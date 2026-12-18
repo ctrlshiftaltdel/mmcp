@@ -1,0 +1,133 @@
+# mmcp (Multi-purpose MCP) Configuration Example
+# Copy to config.yaml and adjust for your environment.
+# Environment variable overrides:
+#   MMCP_CONFIG     - path to config YAML file
+#   MMCP_BIND       - HTTP bind address (overrides server.bind)
+#   MMCP_PUBLIC_URL - public HTTPS base URL (overrides server.public_url)
+#   MMCP_DB_PATH    - SQLite database path (overrides server.db_path)
+
+server:
+  # Local bind address for `mmcp serve --http`
+  bind: "127.0.0.1:8787"
+  # Public URL used in OAuth metadata (issuer, endpoints, WWW-Authenticate)
+  # For Gemini Web, expose behind HTTPS (e.g., Caddy or Cloudflare Tunnel).
+  public_url: "https://mcp.example.com"
+  # SQLite database path (tasks, OAuth clients/codes/tokens, audit logs)
+  db_path: "./mmcp.db"
+  # Default command timeout in seconds
+  default_timeout_secs: 60
+  # Maximum output characters returned to LLM (head + tail preserved)
+  max_output_chars: 4000
+  # Additional allowed Host headers for Streamable HTTP (public_url host and loopback are added automatically)
+  allowed_hosts: []
+
+auth:
+  # Authentication mode for HTTP `/mcp`:
+  #   "oauth"  - built-in OAuth 2.1 + PKCE + DCR + static_tokens (recommended for Gemini Web)
+  #   "static" - only static Bearer tokens
+  #   "none"   - no auth (only for local development behind a trusted tunnel)
+  mode: "oauth"
+  # Argon2id password hash for the OAuth /oauth/authorize login page.
+  # Generate with: `mmcp auth hash-password`
+  password_hash: ""
+  # Optional static bearer tokens (e.g., for CLI/automation clients).
+  # Generate with: `mmcp auth create-token`
+  static_tokens: []
+  # Access token lifetime in seconds (default: 1 hour)
+  access_token_ttl_secs: 3600
+  # Refresh token lifetime in seconds (default: 90 days; extended on each refresh without rotation)
+  refresh_token_ttl_secs: 7776000
+  # Authorization code lifetime in seconds (default: 5 minutes)
+  auth_code_ttl_secs: 300
+  # Allowed OAuth redirect URI patterns (glob-style `*` wildcards supported).
+  # Google Gemini Web uses https://oauth-redirect*.googleusercontent.com/r/* and /a/*.
+  allowed_redirect_uris:
+    - "https://oauth-redirect.googleusercontent.com/r/*"
+    - "https://oauth-redirect.googleusercontent.com/a/*"
+    - "https://oauth-redirect-sandbox.googleusercontent.com/r/*"
+    - "https://oauth-redirect-sandbox.googleusercontent.com/a/*"
+    - "https://oauth-redirect*.googleusercontent.com/r/*"
+    - "https://oauth-redirect*.googleusercontent.com/a/*"
+    - "http://localhost:*"
+    - "http://127.0.0.1:*"
+
+policy:
+  # Toggle raw shell tools (`run_command`, `enqueue_command`)
+  allow_raw_shell: true
+  # Default target name when omitted by tool callers
+  default_target: "local"
+  # Regex patterns that are always rejected in shell commands
+  denied_command_patterns:
+    - '(?i)\brm\s+(-[a-z]*r[a-z]*\s+)?(-[a-z]*f[a-z]*\s+)?/\s*$'
+    - '(?i)\brm\s+-[a-z]*rf[a-z]*\s+/\*'
+    - '(?i)\bmkfs\b'
+    - '(?i)\bdd\s+.*\bof=/dev/'
+    - '(?i):\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'
+    - '(?i)\b(shutdown|reboot|poweroff|halt)\b'
+  # Extra regex patterns to redact from command outputs/logs (built-in secret patterns always apply)
+  extra_redact_patterns: []
+  # Allowed GitHub owners/organizations for gh_* tools (empty = allow any owner)
+  github_allowed_owners: []
+  # Optional repo-level allowlist
+  github_allowed_repos: []
+
+targets:
+  local:
+    kind: "local"
+    # Optional default working directory
+    default_cwd: "."
+    # Allowed cwd prefixes (empty = allow any directory)
+    allowed_cwds: []
+    # Optional shell binary (defaults to /bin/sh)
+    shell: "/bin/sh"
+    # Optional extra environment variables
+    env: {}
+
+  # Example Debian/Ubuntu SSH target (uses host `ssh` binary with ControlMaster=auto & BatchMode=yes)
+  # prod:
+  #   kind: "ssh"
+  #   ssh_host: "ubuntu-prod"
+  #   default_cwd: "/srv/app"
+  #   allowed_cwds:
+  #     - "/srv/app"
+  #     - "/etc/nginx"
+  #     - "/var/log"
+  #   control_path: "/tmp/mmcp-ssh-%r@%h:%p"
+  #   control_persist: "5m"
+
+# Declarative sites managed by the `site_*` plugin
+sites: {}
+  # Example Debian/Ubuntu systemd + nginx site over SSH:
+  # web-nginx:
+  #   target: "prod"
+  #   kind: "systemd"
+  #   service: "nginx"
+  #   cwd: "/etc/nginx"
+  #   use_sudo: true
+  #   health_url: "https://example.com/healthz"
+  #   validate_before_reload: "sudo -n nginx -t"
+  #   deploy_cmd: "cd /srv/app && git pull --ff-only && sudo -n systemctl reload nginx"
+  #
+  # Example Docker Compose site:
+  # api-stack:
+  #   target: "prod"
+  #   kind: "docker_compose"
+  #   service: "api"
+  #   cwd: "/srv/app"
+  #   health_url: "http://127.0.0.1:8080/healthz"
+  #   deploy_cmd: "docker compose pull && docker compose up -d"
+
+plugins:
+  # Directory containing declarative YAML tool definitions (`*.yaml` / `*.yml`)
+  custom_tools_dir: "./tools.d"
+  # Enable declarative site management tools (`site_*`)
+  site: true
+  # Enable GitHub CLI wrapper tools (`gh_*`)
+  github: true
+  # Built-in plugins enabled
+  enabled:
+    - "core"
+    - "shell"
+    - "custom"
+    - "site"
+    - "github"

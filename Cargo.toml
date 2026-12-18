@@ -1,0 +1,36 @@
+[package]
+name = "mmcp"
+version = "0.1.0"
+edition = "2024"
+description = "Multi-purpose MCP gateway for Gemini Web/App/Desktop/CLI"
+
+[dependencies]
+rmcp = { version = "3", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+schemars = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+hex = "0.4"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+argon2 = "0.5"
+url = "2"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+http-body-util = "0.1"
