@@ -186,6 +186,63 @@ pub fn truncate_head_tail(input: &str, max_chars: usize) -> String {
     format!("{head}{marker}{tail}")
 }
 
+/// Truncates `input` to `<= max_bytes` UTF-8 bytes without splitting multi-byte characters,
+/// preserving both head and tail with a `[truncated ... bytes]` marker.
+/// When `max_bytes == 0`, returns `input` unchanged (unlimited).
+pub fn truncate_bytes_head_tail(input: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || input.len() <= max_bytes {
+        return input.to_string();
+    }
+
+    // Reserve space for the marker using an upper-bound omitted byte count.
+    let approx_omitted = input.len().saturating_sub(max_bytes);
+    let marker = format!("\n... [truncated {approx_omitted} bytes] ...\n");
+
+    if max_bytes <= marker.len() + 8 {
+        let mut end = max_bytes.min(input.len());
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        return input[..end].to_string();
+    }
+
+    let budget = max_bytes - marker.len();
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head_end = head_budget.min(input.len());
+    while head_end > 0 && !input.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+
+    let mut tail_start = input.len().saturating_sub(tail_budget);
+    while tail_start < input.len() && !input.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+
+    if tail_start <= head_end {
+        return input.to_string();
+    }
+
+    let actual_omitted = tail_start - head_end;
+    let final_marker = format!("\n... [truncated {actual_omitted} bytes] ...\n");
+    // Ensure final result never exceeds max_bytes even if actual_omitted has more digits
+    let combined = format!("{}{final_marker}{}", &input[..head_end], &input[tail_start..]);
+    if combined.len() <= max_bytes {
+        return combined;
+    }
+
+    // Trim a few bytes from head if digit count grew
+    let overflow = combined.len() - max_bytes;
+    let mut adj_head = head_end.saturating_sub(overflow);
+    while adj_head > 0 && !input.is_char_boundary(adj_head) {
+        adj_head -= 1;
+    }
+    let adj_omitted = tail_start.saturating_sub(adj_head);
+    let adj_marker = format!("\n... [truncated {adj_omitted} bytes] ...\n");
+    format!("{}{adj_marker}{}", &input[..adj_head], &input[tail_start..])
+}
+
 fn normalize_path_for_check(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;

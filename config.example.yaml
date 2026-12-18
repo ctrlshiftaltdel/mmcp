@@ -21,6 +21,27 @@ server:
   # Additional allowed Host headers for Streamable HTTP (public_url host and loopback are added automatically)
   allowed_hosts: []
 
+logging:
+  # Log level filter (default: "info"; overridden by RUST_LOG or MMCP_LOG_LEVEL)
+  level: "info"
+  # Log output format: "text", "pretty", or "json" (overridden by MMCP_LOG_FORMAT)
+  # Logs always write to stderr so --stdio stdout is never polluted.
+  format: "text"
+
+retention:
+  # Delete terminal tasks (succeeded/failed/cancelled/timed_out) older than N days (0 = disabled)
+  tasks_max_days: 14
+  # Keep at most N terminal tasks (0 = disabled); queued/running tasks are never pruned
+  tasks_max_rows: 5000
+  # Delete audit_logs older than N days (0 = disabled)
+  audit_max_days: 90
+  # Keep at most N audit_logs rows (0 = disabled)
+  audit_max_rows: 20000
+  # Cap stored `tasks.full_output` to N UTF-8 bytes preserving head+tail (0 = unlimited)
+  max_full_output_bytes: 524288
+  # Background SQLite cleanup interval in seconds (0 = disabled; minimum effective 60s)
+  cleanup_interval_secs: 3600
+
 auth:
   # Authentication mode for HTTP `/mcp`:
   #   "oauth"  - built-in OAuth 2.1 + PKCE + DCR + static_tokens (recommended for Gemini Web)

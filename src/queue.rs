@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -11,8 +11,16 @@ use uuid::Uuid;
 
 use crate::config::AppConfig;
 use crate::db::{AuditLogEntry, Database, TaskRecord};
-use crate::policy::PolicyEngine;
+use crate::policy::{PolicyEngine, truncate_bytes_head_tail, truncate_head_tail};
 use crate::targets::{resolve_target, run_target_command};
+
+tokio::task_local! {
+    pub static CURRENT_REQUEST_ID: Option<String>;
+}
+
+pub fn current_request_id() -> Option<String> {
+    CURRENT_REQUEST_ID.try_with(Clone::clone).ok().flatten()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSyncResult {
@@ -144,7 +152,29 @@ impl TaskQueue {
             None
         } else {
             let lock = self.get_write_lock(&target_name, &effective_cwd);
-            Some(lock.lock_owned().await)
+            let wait_start = Instant::now();
+            let guard = lock.lock_owned().await;
+            let lock_wait_ms = wait_start.elapsed().as_millis() as i64;
+            if lock_wait_ms >= 50 {
+                tracing::info!(
+                    target = %target_name,
+                    cwd = %effective_cwd,
+                    tool,
+                    user_id,
+                    lock_wait_ms,
+                    "waited for per-(target, cwd) write lock"
+                );
+            } else {
+                tracing::debug!(
+                    target = %target_name,
+                    cwd = %effective_cwd,
+                    tool,
+                    user_id,
+                    lock_wait_ms,
+                    "acquired per-(target, cwd) write lock"
+                );
+            }
+            Some(guard)
         };
 
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -162,17 +192,35 @@ impl TaskQueue {
         let stdout = self.policy.sanitize_and_truncate(&output.stdout);
         let stderr = self.policy.sanitize_and_truncate(&output.stderr);
 
+        let err_summary = if output.timed_out {
+            Some(format!("timed out after {}s", timeout.as_secs()))
+        } else if output.cancelled {
+            Some("cancelled".to_string())
+        } else if output.exit_code != Some(0) {
+            let s = stderr.trim();
+            if s.is_empty() {
+                Some(format!("exited with code {:?}", output.exit_code))
+            } else {
+                Some(s.to_string())
+            }
+        } else {
+            None
+        };
+
         let args_json = serde_json::json!({
             "command": command,
             "target": target_name,
             "cwd": effective_cwd,
             "read_only": read_only,
         });
-        let _ = self.record_audit_for_user(
+        let _ = self.record_audit_detailed(
             client,
             user_id,
+            os_user,
             tool,
             &args_json.to_string(),
+            err_summary.as_deref(),
+            None,
             &target_name,
             output.exit_code,
             output.duration_ms,
@@ -288,11 +336,14 @@ impl TaskQueue {
             "cwd": task.cwd,
             "read_only": read_only,
         });
-        let _ = self.record_audit_for_user(
+        let _ = self.record_audit_detailed(
             client,
             user_id,
+            os_user,
             tool,
             &args_json.to_string(),
+            None,
+            None,
             &target_name,
             None,
             0,
@@ -486,15 +537,59 @@ impl TaskQueue {
         exit_code: Option<i32>,
         duration_ms: i64,
     ) -> Result<()> {
+        self.record_audit_detailed(
+            client,
+            user_id,
+            None,
+            tool,
+            raw_args,
+            None,
+            None,
+            target,
+            exit_code,
+            duration_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit_detailed(
+        &self,
+        client: &str,
+        user_id: &str,
+        os_user: Option<&str>,
+        tool: &str,
+        raw_args: &str,
+        error_summary: Option<&str>,
+        request_id: Option<&str>,
+        target: &str,
+        exit_code: Option<i32>,
+        duration_ms: i64,
+    ) -> Result<()> {
         let mut hasher = Sha256::new();
         hasher.update(raw_args.as_bytes());
         let args_hash = hex::encode(hasher.finalize());
+
+        let redacted_args = self.policy.redact_secrets(raw_args);
+        let args_summary = Some(truncate_head_tail(&redacted_args, 256));
+
+        let redacted_err = error_summary
+            .filter(|s| !s.trim().is_empty())
+            .map(|e| truncate_head_tail(&self.policy.redact_secrets(e), 256));
+
+        let req_id = request_id
+            .map(ToString::to_string)
+            .or_else(current_request_id);
+
         let entry = AuditLogEntry {
             timestamp: Utc::now().to_rfc3339(),
             client: client.to_string(),
             user_id: user_id.to_string(),
+            os_user: os_user.map(ToString::to_string),
             tool: tool.to_string(),
             args_hash,
+            args_summary,
+            error_summary: redacted_err,
+            request_id: req_id,
             target: target.to_string(),
             exit_code,
             duration_ms,
@@ -502,13 +597,33 @@ impl TaskQueue {
         self.db.insert_audit_log(&entry)
     }
 
-    /// Spawns the background worker loop. Dropping or sending `true` on `shutdown_rx` stops it cleanly.
+    /// Spawns the background worker loop (plus periodic SQLite retention cleanup).
+    /// Sending `true` on `shutdown_rx` stops it cleanly.
     pub fn spawn_worker(&self, mut shutdown_rx: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
         let queue = self.clone();
         tokio::spawn(async move {
+            let cleanup_interval_secs = queue.config.retention.cleanup_interval_secs;
+            let mut next_cleanup = if cleanup_interval_secs > 0 {
+                // Run once on startup
+                queue.run_retention_prune();
+                let effective = cleanup_interval_secs.max(60);
+                Some(tokio::time::Instant::now() + Duration::from_secs(effective))
+            } else {
+                None
+            };
+
             loop {
                 if *shutdown_rx.borrow() {
                     break;
+                }
+
+                if let Some(deadline) = next_cleanup
+                    && tokio::time::Instant::now() >= deadline
+                {
+                    queue.run_retention_prune();
+                    let effective = cleanup_interval_secs.max(60);
+                    next_cleanup =
+                        Some(tokio::time::Instant::now() + Duration::from_secs(effective));
                 }
 
                 // Claim all immediately available queued tasks and dispatch them.
@@ -546,6 +661,29 @@ impl TaskQueue {
         })
     }
 
+    fn run_retention_prune(&self) {
+        let now = Utc::now();
+        match self
+            .db
+            .prune_expired(&self.config.retention, &now.to_rfc3339(), now.timestamp())
+        {
+            Ok(stats) => {
+                if stats.total_deleted() > 0 {
+                    tracing::info!(
+                        tasks_deleted = stats.tasks_deleted,
+                        audit_deleted = stats.audit_deleted,
+                        oauth_codes_deleted = stats.oauth_codes_deleted,
+                        oauth_tokens_deleted = stats.oauth_tokens_deleted,
+                        "pruned expired sqlite records"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "sqlite retention prune failed");
+            }
+        }
+    }
+
     async fn execute_claimed_task(&self, task: TaskRecord) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -579,7 +717,29 @@ impl TaskQueue {
             None
         } else {
             let lock = self.get_write_lock(&task.target, &task.cwd);
-            Some(lock.lock_owned().await)
+            let wait_start = Instant::now();
+            let guard = lock.lock_owned().await;
+            let lock_wait_ms = wait_start.elapsed().as_millis() as i64;
+            if lock_wait_ms >= 50 {
+                tracing::info!(
+                    task_id = %task.id,
+                    target = %task.target,
+                    cwd = %task.cwd,
+                    user_id = %task.user_id,
+                    lock_wait_ms,
+                    "worker waited for per-(target, cwd) write lock"
+                );
+            } else {
+                tracing::debug!(
+                    task_id = %task.id,
+                    target = %task.target,
+                    cwd = %task.cwd,
+                    user_id = %task.user_id,
+                    lock_wait_ms,
+                    "worker acquired per-(target, cwd) write lock"
+                );
+            }
+            Some(guard)
         };
 
         // Re-check if task was cancelled while waiting for the write lock
@@ -623,6 +783,10 @@ impl TaskQueue {
                 } else {
                     format!("{redacted_stdout}\n[stderr]\n{redacted_stderr}")
                 };
+                let capped_full = truncate_bytes_head_tail(
+                    &combined_full,
+                    self.config.retention.max_full_output_bytes,
+                );
 
                 let (status, err_msg) = if out.cancelled {
                     ("cancelled", Some("cancelled by user".to_string()))
@@ -642,17 +806,33 @@ impl TaskQueue {
                     status,
                     Some(&stdout_tail),
                     Some(&stderr_tail),
-                    Some(&combined_full),
+                    Some(&capped_full),
                     out.exit_code,
                     err_msg.as_deref(),
                     &finished_at,
                 );
 
-                let _ = self.record_audit_for_user(
+                let audit_err = err_msg.clone().or_else(|| {
+                    if out.exit_code != Some(0) {
+                        let s = stderr_tail.trim();
+                        if s.is_empty() {
+                            Some(format!("exited with code {:?}", out.exit_code))
+                        } else {
+                            Some(s.to_string())
+                        }
+                    } else {
+                        None
+                    }
+                });
+
+                let _ = self.record_audit_detailed(
                     "worker",
                     &task.user_id,
+                    task.os_user.as_deref(),
                     &task.tool,
                     &task.command,
+                    audit_err.as_deref(),
+                    None,
                     &task.target,
                     out.exit_code,
                     out.duration_ms,

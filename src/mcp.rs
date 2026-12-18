@@ -1,7 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
+use axum::extract::Request;
+use axum::http::HeaderValue;
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router, middleware};
 use rmcp::ErrorData as McpError;
@@ -17,6 +22,8 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::cors::CorsLayer;
+use tracing::Instrument;
+use uuid::Uuid;
 
 use crate::auth::{
     AuthState, AuthenticatedUser, bearer_auth_middleware, extract_host_authority, oauth_router,
@@ -26,7 +33,10 @@ use crate::db::Database;
 use crate::plugins::custom::{CustomToolDef, load_custom_tools};
 use crate::plugins::github::{GithubPlugin, build_github_tools, is_github_tool};
 use crate::plugins::site::{build_site_tools, execute_site_tool_for_user, is_site_tool};
-use crate::queue::TaskQueue;
+use crate::queue::{CURRENT_REQUEST_ID, TaskQueue};
+
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
 
 #[derive(Clone)]
 pub struct MmcpServer {
@@ -87,6 +97,14 @@ impl MmcpServer {
             .map(|u| u.user_id.as_str())
             .unwrap_or(&self.default_user_id);
         self.queue.config().effective_user_policy(user_id)
+    }
+
+    fn extract_request_id(&self, context: &RequestContext<RoleServer>) -> Option<String> {
+        context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<RequestId>())
+            .map(|r| r.0.clone())
     }
 
     pub fn build_tools(&self) -> Vec<Tool> {
@@ -299,8 +317,47 @@ impl ServerHandler for MmcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, McpError> {
-        let cfg = self.queue.config();
+        let started = Instant::now();
         let user_policy = self.resolve_user_policy(&context);
+        let request_id = self.extract_request_id(&context);
+        let tool_name = request.name.clone();
+        let uid = user_policy.user_id.clone();
+        let os_user_log = user_policy.os_user.clone().unwrap_or_default();
+        let req_id_log = request_id.clone().unwrap_or_default();
+
+        let res = CURRENT_REQUEST_ID
+            .scope(
+                request_id,
+                self.dispatch_tool_call(request, &user_policy),
+            )
+            .await;
+
+        let duration_ms = started.elapsed().as_millis() as i64;
+        let is_ok = match &res {
+            Ok(CallToolResponse::Complete(r)) => r.is_error != Some(true),
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        tracing::info!(
+            request_id = %req_id_log,
+            user_id = %uid,
+            os_user = %os_user_log,
+            tool = %tool_name,
+            duration_ms,
+            ok = is_ok,
+            "mcp tool call completed"
+        );
+        res
+    }
+}
+
+impl MmcpServer {
+    async fn dispatch_tool_call(
+        &self,
+        request: CallToolRequestParams,
+        user_policy: &EffectiveUserPolicy,
+    ) -> std::result::Result<CallToolResponse, McpError> {
+        let cfg = self.queue.config();
         let uid = user_policy.user_id.as_str();
         let os_user = user_policy.os_user.as_deref();
         let user_cwds = user_policy.allowed_cwds.as_deref();
@@ -309,6 +366,7 @@ impl ServerHandler for MmcpServer {
         match tool_name {
             "run_command" => {
                 if !user_policy.plugin_allowed("shell", cfg) || !user_policy.allow_raw_shell {
+                    tracing::warn!(user_id = uid, tool = tool_name, "rbac denied: raw shell disabled");
                     return Ok(tool_err(
                         "raw shell execution is disabled by policy (allow_raw_shell = false)",
                     ));
@@ -323,6 +381,12 @@ impl ServerHandler for MmcpServer {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&cfg.policy.default_target);
                 if !user_policy.target_allowed(effective_target) {
+                    tracing::warn!(
+                        user_id = uid,
+                        tool = tool_name,
+                        target = effective_target,
+                        "rbac denied: target not allowed"
+                    );
                     return Ok(tool_err(format!(
                         "user '{uid}' is not allowed to access target '{effective_target}'"
                     )));
@@ -351,6 +415,7 @@ impl ServerHandler for MmcpServer {
             }
             "enqueue_command" => {
                 if !user_policy.plugin_allowed("shell", cfg) || !user_policy.allow_raw_shell {
+                    tracing::warn!(user_id = uid, tool = tool_name, "rbac denied: raw shell disabled");
                     return Ok(tool_err(
                         "raw shell execution is disabled by policy (allow_raw_shell = false)",
                     ));
@@ -365,6 +430,12 @@ impl ServerHandler for MmcpServer {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&cfg.policy.default_target);
                 if !user_policy.target_allowed(effective_target) {
+                    tracing::warn!(
+                        user_id = uid,
+                        tool = tool_name,
+                        target = effective_target,
+                        "rbac denied: target not allowed"
+                    );
                     return Ok(tool_err(format!(
                         "user '{uid}' is not allowed to access target '{effective_target}'"
                     )));
@@ -396,6 +467,7 @@ impl ServerHandler for MmcpServer {
             }
             "task_status" => {
                 if !user_policy.plugin_allowed("core", cfg) {
+                    tracing::warn!(user_id = uid, tool = tool_name, "rbac denied: core plugin disabled");
                     return Ok(tool_err(format!(
                         "user '{uid}' is not allowed to use core task tools"
                     )));
@@ -420,6 +492,7 @@ impl ServerHandler for MmcpServer {
             }
             "task_list" => {
                 if !user_policy.plugin_allowed("core", cfg) {
+                    tracing::warn!(user_id = uid, tool = tool_name, "rbac denied: core plugin disabled");
                     return Ok(tool_err(format!(
                         "user '{uid}' is not allowed to use core task tools"
                     )));
@@ -443,6 +516,7 @@ impl ServerHandler for MmcpServer {
             }
             "task_cancel" => {
                 if !user_policy.plugin_allowed("core", cfg) {
+                    tracing::warn!(user_id = uid, tool = tool_name, "rbac denied: core plugin disabled");
                     return Ok(tool_err(format!(
                         "user '{uid}' is not allowed to use core task tools"
                     )));
@@ -461,11 +535,12 @@ impl ServerHandler for MmcpServer {
             }
             other if is_site_tool(other) => {
                 if !user_policy.plugin_allowed("site", cfg) {
+                    tracing::warn!(user_id = uid, tool = other, "rbac denied: site plugin not permitted");
                     return Ok(tool_err(format!(
                         "site plugin is not permitted for user '{uid}'"
                     )));
                 }
-                match execute_site_tool_for_user(&self.queue, other, request.arguments, &user_policy)
+                match execute_site_tool_for_user(&self.queue, other, request.arguments, user_policy)
                     .await
                 {
                     Ok(val) => Ok(json_text_ok(&val)),
@@ -474,13 +549,14 @@ impl ServerHandler for MmcpServer {
             }
             other if is_github_tool(other) => {
                 if !user_policy.plugin_allowed("github", cfg) {
+                    tracing::warn!(user_id = uid, tool = other, "rbac denied: github plugin not permitted");
                     return Ok(tool_err(format!(
                         "github plugin is not permitted for user '{uid}'"
                     )));
                 }
                 match self
                     .github
-                    .execute_tool_for_user(&self.queue, other, request.arguments, &user_policy)
+                    .execute_tool_for_user(&self.queue, other, request.arguments, user_policy)
                     .await
                 {
                     Ok(val) => Ok(json_text_ok(&val)),
@@ -495,6 +571,7 @@ impl ServerHandler for MmcpServer {
                     ));
                 };
                 if !user_policy.plugin_allowed("custom", cfg) {
+                    tracing::warn!(user_id = uid, tool = other, "rbac denied: custom tools not permitted");
                     return Ok(tool_err(format!(
                         "custom tools are not permitted for user '{uid}'"
                     )));
@@ -505,6 +582,12 @@ impl ServerHandler for MmcpServer {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&cfg.policy.default_target);
                 if !user_policy.target_allowed(effective_target) {
+                    tracing::warn!(
+                        user_id = uid,
+                        tool = other,
+                        target = effective_target,
+                        "rbac denied: target not allowed"
+                    );
                     return Ok(tool_err(format!(
                         "user '{uid}' is not allowed to access target '{effective_target}'"
                     )));
@@ -618,7 +701,36 @@ pub fn build_http_router(config: Arc<AppConfig>, db: Database, server: MmcpServe
         .route("/healthz", get(healthz))
         .merge(oauth_router(auth_state))
         .merge(protected_mcp)
+        .layer(middleware::from_fn(request_id_middleware))
         .layer(CorsLayer::permissive())
+}
+
+async fn request_id_middleware(mut req: Request, next: Next) -> Response {
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    req.extensions_mut().insert(RequestId(req_id.clone()));
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let span = tracing::info_span!(
+        "http_request",
+        request_id = %req_id,
+        method = %method,
+        path = %path
+    );
+
+    let mut resp = next.run(req).instrument(span).await;
+    if let Ok(hv) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert("x-request-id", hv);
+    }
+    resp
 }
 
 async fn healthz() -> Json<Value> {

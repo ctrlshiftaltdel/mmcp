@@ -3,8 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+
+use crate::config::RetentionConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
@@ -73,11 +76,32 @@ pub struct AuditLogEntry {
     pub timestamp: String,
     pub client: String,
     pub user_id: String,
+    pub os_user: Option<String>,
     pub tool: String,
     pub args_hash: String,
+    pub args_summary: Option<String>,
+    pub error_summary: Option<String>,
+    pub request_id: Option<String>,
     pub target: String,
     pub exit_code: Option<i32>,
     pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneStats {
+    pub tasks_deleted: usize,
+    pub audit_deleted: usize,
+    pub oauth_codes_deleted: usize,
+    pub oauth_tokens_deleted: usize,
+}
+
+impl PruneStats {
+    pub fn total_deleted(&self) -> usize {
+        self.tasks_deleted
+            + self.audit_deleted
+            + self.oauth_codes_deleted
+            + self.oauth_tokens_deleted
+    }
 }
 
 #[derive(Clone)]
@@ -180,8 +204,12 @@ impl Database {
                 timestamp TEXT NOT NULL,
                 client TEXT NOT NULL,
                 user_id TEXT NOT NULL DEFAULT 'default',
+                os_user TEXT,
                 tool TEXT NOT NULL,
                 args_hash TEXT NOT NULL,
+                args_summary TEXT,
+                error_summary TEXT,
+                request_id TEXT,
                 target TEXT NOT NULL,
                 exit_code INTEGER,
                 duration_ms INTEGER NOT NULL
@@ -197,7 +225,7 @@ impl Database {
         })
     }
 
-    /// Idempotently adds columns introduced in later phases to existing SQLite databases.
+    /// Idempotently adds columns and indexes introduced in later phases to existing SQLite databases.
     fn migrate_schema(conn: &Connection) -> Result<()> {
         let migrations = [
             ("tasks", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
@@ -205,6 +233,10 @@ impl Database {
             ("oauth_codes", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
             ("oauth_tokens", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
             ("audit_logs", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("audit_logs", "os_user", "TEXT"),
+            ("audit_logs", "args_summary", "TEXT"),
+            ("audit_logs", "error_summary", "TEXT"),
+            ("audit_logs", "request_id", "TEXT"),
         ];
 
         for (table, col, col_def) in migrations {
@@ -215,6 +247,19 @@ impl Database {
                 })?;
             }
         }
+
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_user_time
+                ON audit_logs(user_id, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_time
+                ON audit_logs(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_tasks_user_created
+                ON tasks(user_id, created_at DESC);
+            ",
+        )
+        .context("failed to create sqlite indexes")?;
+
         Ok(())
     }
 
@@ -715,26 +760,37 @@ impl Database {
         })
     }
 
-    // --- Audit Logs ---
+    // --- Audit Logs & Retention ---
 
     pub fn insert_audit_log(&self, entry: &AuditLogEntry) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "INSERT INTO audit_logs (
-                timestamp, client, user_id, tool, args_hash, target, exit_code, duration_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                timestamp, client, user_id, os_user, tool, args_hash,
+                args_summary, error_summary, request_id, target, exit_code, duration_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 entry.timestamp,
                 entry.client,
                 entry.user_id,
+                entry.os_user,
                 entry.tool,
                 entry.args_hash,
+                entry.args_summary,
+                entry.error_summary,
+                entry.request_id,
                 entry.target,
                 entry.exit_code,
                 entry.duration_ms,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn count_tasks(&self) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?;
+        Ok(count)
     }
 
     pub fn count_audit_logs(&self) -> Result<i64> {
@@ -744,27 +800,173 @@ impl Database {
     }
 
     pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>> {
+        self.query_audit_logs(limit, None, None)
+    }
+
+    pub fn query_audit_logs(
+        &self,
+        limit: usize,
+        user_id: Option<&str>,
+        tool: Option<&str>,
+    ) -> Result<Vec<AuditLogEntry>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT timestamp, client, user_id, tool, args_hash, target, exit_code, duration_ms
-             FROM audit_logs ORDER BY id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            Ok(AuditLogEntry {
-                timestamp: row.get(0)?,
-                client: row.get(1)?,
-                user_id: row.get(2)?,
-                tool: row.get(3)?,
-                args_hash: row.get(4)?,
-                target: row.get(5)?,
-                exit_code: row.get(6)?,
-                duration_ms: row.get(7)?,
-            })
-        })?;
+        let lim = limit.clamp(1, 1000) as i64;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        match (user_id, tool) {
+            (Some(uid), Some(t)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT timestamp, client, user_id, os_user, tool, args_hash,
+                            args_summary, error_summary, request_id, target, exit_code, duration_ms
+                     FROM audit_logs
+                     WHERE user_id = ?1 AND tool = ?2
+                     ORDER BY timestamp DESC, id DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![uid, t, lim], Self::row_to_audit)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (Some(uid), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT timestamp, client, user_id, os_user, tool, args_hash,
+                            args_summary, error_summary, request_id, target, exit_code, duration_ms
+                     FROM audit_logs
+                     WHERE user_id = ?1
+                     ORDER BY timestamp DESC, id DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![uid, lim], Self::row_to_audit)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, Some(t)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT timestamp, client, user_id, os_user, tool, args_hash,
+                            args_summary, error_summary, request_id, target, exit_code, duration_ms
+                     FROM audit_logs
+                     WHERE tool = ?1
+                     ORDER BY timestamp DESC, id DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![t, lim], Self::row_to_audit)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT timestamp, client, user_id, os_user, tool, args_hash,
+                            args_summary, error_summary, request_id, target, exit_code, duration_ms
+                     FROM audit_logs
+                     ORDER BY timestamp DESC, id DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![lim], Self::row_to_audit)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
         }
         Ok(out)
+    }
+
+    fn row_to_audit(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
+        Ok(AuditLogEntry {
+            timestamp: row.get(0)?,
+            client: row.get(1)?,
+            user_id: row.get(2)?,
+            os_user: row.get(3)?,
+            tool: row.get(4)?,
+            args_hash: row.get(5)?,
+            args_summary: row.get(6)?,
+            error_summary: row.get(7)?,
+            request_id: row.get(8)?,
+            target: row.get(9)?,
+            exit_code: row.get(10)?,
+            duration_ms: row.get(11)?,
+        })
+    }
+
+    /// Prunes expired/excess terminal tasks, audit_logs, and expired/used/revoked OAuth records.
+    /// Never deletes `queued` or `running` tasks.
+    pub fn prune_expired(
+        &self,
+        retention: &RetentionConfig,
+        now_rfc3339: &str,
+        now_unix: i64,
+    ) -> Result<PruneStats> {
+        let now_dt: DateTime<Utc> = DateTime::parse_from_rfc3339(now_rfc3339)
+            .map(|dt| dt.with_timezone(&Utc))
+            .with_context(|| format!("invalid RFC3339 timestamp '{now_rfc3339}'"))?;
+
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stats = PruneStats::default();
+
+        // 1. Terminal tasks by age
+        if retention.tasks_max_days > 0 {
+            let cutoff = (now_dt - ChronoDuration::days(retention.tasks_max_days as i64))
+                .to_rfc3339();
+            stats.tasks_deleted += conn.execute(
+                "DELETE FROM tasks
+                 WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out')
+                   AND COALESCE(finished_at, created_at) < ?1",
+                params![cutoff],
+            )?;
+        }
+
+        // 2. Terminal tasks by max_rows
+        if retention.tasks_max_rows > 0 {
+            stats.tasks_deleted += conn.execute(
+                "DELETE FROM tasks
+                 WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out')
+                   AND id NOT IN (
+                       SELECT id FROM tasks
+                       WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out')
+                       ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC
+                       LIMIT ?1
+                   )",
+                params![retention.tasks_max_rows as i64],
+            )?;
+        }
+
+        // 3. Audit logs by age
+        if retention.audit_max_days > 0 {
+            let cutoff = (now_dt - ChronoDuration::days(retention.audit_max_days as i64))
+                .to_rfc3339();
+            stats.audit_deleted += conn.execute(
+                "DELETE FROM audit_logs WHERE timestamp < ?1",
+                params![cutoff],
+            )?;
+        }
+
+        // 4. Audit logs by max_rows
+        if retention.audit_max_rows > 0 {
+            stats.audit_deleted += conn.execute(
+                "DELETE FROM audit_logs
+                 WHERE id NOT IN (
+                     SELECT id FROM audit_logs
+                     ORDER BY timestamp DESC, id DESC
+                     LIMIT ?1
+                 )",
+                params![retention.audit_max_rows as i64],
+            )?;
+        }
+
+        // 5. Expired or used OAuth authorization codes
+        stats.oauth_codes_deleted += conn.execute(
+            "DELETE FROM oauth_codes WHERE expires_at < ?1 OR used = 1",
+            params![now_unix],
+        )?;
+
+        // 6. Expired or revoked OAuth tokens
+        stats.oauth_tokens_deleted += conn.execute(
+            "DELETE FROM oauth_tokens WHERE refresh_expires_at < ?1 OR revoked = 1",
+            params![now_unix],
+        )?;
+
+        if stats.total_deleted() > 0 {
+            // Non-fatal on in-memory DBs
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        }
+
+        Ok(stats)
     }
 }

@@ -242,6 +242,7 @@ async fn register_client(
 
     for uri in &req.redirect_uris {
         if !is_redirect_uri_allowed(uri, &state.config.auth.allowed_redirect_uris) {
+            tracing::warn!(redirect_uri = %uri, "oauth register rejected disallowed redirect_uri");
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_redirect_uri",
@@ -372,6 +373,7 @@ fn validate_authorize_params(
     }
 
     if !is_redirect_uri_allowed(redirect_uri, &state.config.auth.allowed_redirect_uris) {
+        tracing::warn!(client_id, redirect_uri, "oauth authorize rejected disallowed redirect_uri");
         return Err((
             StatusCode::BAD_REQUEST,
             "redirect_uri is not in allowed_redirect_uris".to_string(),
@@ -478,6 +480,12 @@ async fn authorize_post(
     };
 
     let Some(user_id) = authenticated_user_id else {
+        tracing::warn!(
+            client_id = %form.client_id,
+            username = %if multi_user { form.username.trim() } else { "default" },
+            multi_user,
+            "oauth authorize failed: invalid credentials"
+        );
         let client_label = client.client_name.as_deref().unwrap_or(&client.client_id);
         let msg = if multi_user {
             "Invalid username or password. Please try again."
@@ -513,7 +521,7 @@ async fn authorize_post(
     let record = OAuthCode {
         code: code.clone(),
         client_id: form.client_id.clone(),
-        user_id,
+        user_id: user_id.clone(),
         redirect_uri: form.redirect_uri.clone(),
         scope,
         code_challenge: form.code_challenge.clone(),
@@ -530,6 +538,12 @@ async fn authorize_post(
         )
             .into_response();
     }
+
+    tracing::info!(
+        user_id = %user_id,
+        client_id = %form.client_id,
+        "oauth authorization code issued"
+    );
 
     let mut redirect = match Url::parse(&form.redirect_uri) {
         Ok(u) => u,
@@ -719,8 +733,8 @@ fn handle_authorization_code_grant(
     let token_row = OAuthToken {
         access_token_hash: sha256_hex(&access_token),
         refresh_token_hash: sha256_hex(&refresh_token),
-        client_id: auth_code.client_id,
-        user_id: auth_code.user_id,
+        client_id: auth_code.client_id.clone(),
+        user_id: auth_code.user_id.clone(),
         scope: auth_code.scope.clone(),
         access_expires_at: now + access_ttl,
         refresh_expires_at: now + refresh_ttl,
@@ -737,6 +751,13 @@ fn handle_authorization_code_grant(
             "failed to persist token",
         );
     }
+
+    tracing::info!(
+        user_id = %auth_code.user_id,
+        client_id = %auth_code.client_id,
+        grant_type = "authorization_code",
+        "oauth token issued"
+    );
 
     let mut resp = Json(TokenResponse {
         access_token,
@@ -827,6 +848,12 @@ fn handle_refresh_token_grant(
 
     match updated {
         Ok(true) => {
+            tracing::info!(
+                user_id = %existing.user_id,
+                client_id = %existing.client_id,
+                grant_type = "refresh_token",
+                "oauth token refreshed"
+            );
             let mut resp = Json(TokenResponse {
                 access_token: new_access_token,
                 token_type: "Bearer",
@@ -890,6 +917,7 @@ pub async fn bearer_auth_middleware(
         .filter(|s| !s.is_empty());
 
     let Some(token) = bearer else {
+        tracing::warn!(path = %req.uri().path(), "bearer auth failed: missing Authorization header");
         return unauthorized_response(&state.config);
     };
 
@@ -925,6 +953,7 @@ pub async fn bearer_auth_middleware(
         }
     }
 
+    tracing::warn!(path = %req.uri().path(), "bearer auth failed: invalid or expired token");
     unauthorized_response(&state.config)
 }
 

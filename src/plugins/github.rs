@@ -667,16 +667,32 @@ impl GithubPlugin {
         let stdout = queue.policy().sanitize_and_truncate(&raw_stdout);
         let stderr = queue.policy().sanitize_and_truncate(&raw_stderr);
 
+        let err_summary = if timed_out {
+            Some("gh command timed out".to_string())
+        } else if exit_code != Some(0) {
+            let s = stderr.trim();
+            if s.is_empty() {
+                Some(format!("gh exited with code {exit_code:?}"))
+            } else {
+                Some(s.to_string())
+            }
+        } else {
+            None
+        };
+
         let args_str = serde_json::json!({
             "repo": repo,
             "args": args,
         })
         .to_string();
-        let _ = queue.record_audit_for_user(
+        let _ = queue.record_audit_detailed(
             "mcp",
             user_id,
+            os_user,
             tool_name,
             &args_str,
+            err_summary.as_deref(),
+            None,
             "github",
             exit_code,
             duration_ms,

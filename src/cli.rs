@@ -6,9 +6,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
 
 use crate::auth::{create_static_token, hash_password};
-use crate::config::{AppConfig, TargetKind, validate_os_user};
+use crate::config::{AppConfig, LoggingConfig, TargetKind, validate_os_user};
 use crate::db::Database;
 use crate::mcp::{MmcpServer, build_http_router, serve_stdio};
 use crate::plugins::custom::load_custom_tools;
@@ -34,6 +35,8 @@ pub enum Commands {
     Auth(AuthArgs),
     /// Verify configuration, SQLite DB, targets, and host tools
     Doctor(DoctorArgs),
+    /// Inspect recent SQLite audit log entries
+    Audit(AuditArgs),
 }
 
 #[derive(Debug, Args)]
@@ -82,17 +85,98 @@ pub struct DoctorArgs {
     /// Path to YAML configuration file
     #[arg(long, short)]
     pub config: Option<PathBuf>,
+}
 
-    /// Optional configured user name to impersonate in --stdio mode (defaults to "default")
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Path to YAML configuration file
+    #[arg(long, short)]
+    pub config: Option<PathBuf>,
+
+    /// Maximum number of audit entries to display
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    /// Filter by user_id
     #[arg(long)]
     pub user: Option<String>,
+
+    /// Filter by tool name
+    #[arg(long)]
+    pub tool: Option<String>,
+
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Initializes `tracing_subscriber` writing strictly to `stderr` (never polluting stdio MCP stdout).
+/// Level precedence: `RUST_LOG` > `MMCP_LOG_LEVEL` > `config.logging.level` > `"info"`.
+/// Format precedence: `MMCP_LOG_FORMAT` > `config.logging.format` > `"text"`.
+pub fn init_logging(logging: &LoggingConfig) {
+    let level_spec = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("MMCP_LOG_LEVEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            if logging.level.trim().is_empty() {
+                "info".to_string()
+            } else {
+                logging.level.trim().to_string()
+            }
+        });
+
+    let format = std::env::var("MMCP_LOG_FORMAT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| logging.format.clone())
+        .to_ascii_lowercase();
+
+    let filter = EnvFilter::try_new(&level_spec).unwrap_or_else(|_| EnvFilter::new("info"));
+
+    match format.as_str() {
+        "json" => {
+            let _ = tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+        "pretty" => {
+            let _ = tracing_subscriber::fmt()
+                .pretty()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+        _ => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+    }
 }
 
 pub async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Serve(args) => run_serve(args).await,
-        Commands::Auth(args) => run_auth(args),
-        Commands::Doctor(args) => run_doctor(args),
+        Commands::Auth(args) => {
+            init_logging(&LoggingConfig::default());
+            run_auth(args)
+        }
+        Commands::Doctor(args) => {
+            init_logging(&LoggingConfig::default());
+            run_doctor(args)
+        }
+        Commands::Audit(args) => {
+            init_logging(&LoggingConfig::default());
+            run_audit(args)
+        }
     }
 }
 
@@ -105,6 +189,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     if let Some(bind) = args.bind {
         cfg.server.bind = bind;
     }
+    init_logging(&cfg.logging);
     let default_user_id = match args.user {
         Some(ref u) => {
             if !cfg.auth.users.is_empty() && !cfg.auth.users.contains_key(u) {
@@ -199,6 +284,19 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
     println!("     public_url : {}", cfg.public_url_trimmed());
     println!("     db_path    : {}", cfg.server.db_path.display());
     println!("     auth.mode  : {}", cfg.auth.mode);
+    println!(
+        "     logging    : level={}, format={}",
+        cfg.logging.level, cfg.logging.format
+    );
+    println!(
+        "     retention  : tasks={}d/{}rows, audit={}d/{}rows, full_output_cap={}B, cleanup={}s",
+        cfg.retention.tasks_max_days,
+        cfg.retention.tasks_max_rows,
+        cfg.retention.audit_max_days,
+        cfg.retention.audit_max_rows,
+        cfg.retention.max_full_output_bytes,
+        cfg.retention.cleanup_interval_secs
+    );
 
     if cfg.auth.users.is_empty() {
         if cfg.auth.mode == "oauth" && cfg.auth.password_hash.trim().is_empty() {
@@ -238,8 +336,14 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
 
     match Database::open(&cfg.server.db_path) {
         Ok(db) => {
+            let tasks = db.count_tasks().unwrap_or(0);
             let audits = db.count_audit_logs().unwrap_or(0);
-            println!("[OK] SQLite DB ready (audit_logs={audits})");
+            let db_bytes = std::fs::metadata(&cfg.server.db_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            println!(
+                "[OK] SQLite DB ready (tasks={tasks}, audit_logs={audits}, size={db_bytes} bytes)"
+            );
         }
         Err(e) => println!("[ERR] SQLite DB error: {e:#}"),
     }
@@ -311,6 +415,47 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
         } else {
             println!("[INFO] Binary '{bin}' not found in PATH");
         }
+    }
+
+    Ok(())
+}
+
+fn run_audit(args: AuditArgs) -> Result<()> {
+    let cfg = AppConfig::load(args.config.as_deref())?;
+    let db = Database::open(&cfg.server.db_path)?;
+    let entries = db.query_audit_logs(args.limit, args.user.as_deref(), args.tool.as_deref())?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+
+    if entries.is_empty() {
+        println!("No audit log entries found.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<24} {:<10} {:<10} {:<16} {:<8} {:<6} {:<8} SUMMARY",
+        "TIMESTAMP", "USER", "OS_USER", "TOOL", "TARGET", "EXIT", "DUR_MS"
+    );
+    for e in entries {
+        let ts = e.timestamp.chars().take(24).collect::<String>();
+        let os_u = e.os_user.as_deref().unwrap_or("-");
+        let exit = e
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let summary = e
+            .error_summary
+            .as_deref()
+            .or(e.args_summary.as_deref())
+            .unwrap_or("-");
+        let compact: String = summary.replace('\n', " ").chars().take(80).collect();
+        println!(
+            "{:<24} {:<10} {:<10} {:<16} {:<8} {:<6} {:<8} {}",
+            ts, e.user_id, os_u, e.tool, e.target, exit, e.duration_ms, compact
+        );
     }
 
     Ok(())

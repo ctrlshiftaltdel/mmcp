@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct AppConfig {
     pub server: ServerSettings,
+    pub logging: LoggingConfig,
+    pub retention: RetentionConfig,
     pub auth: AuthConfig,
     pub policy: PolicyConfig,
     pub targets: BTreeMap<String, TargetConfig>,
@@ -21,11 +23,61 @@ impl Default for AppConfig {
         targets.insert("local".to_string(), TargetConfig::default_local());
         Self {
             server: ServerSettings::default(),
+            logging: LoggingConfig::default(),
+            retention: RetentionConfig::default(),
             auth: AuthConfig::default(),
             policy: PolicyConfig::default(),
             targets,
             sites: BTreeMap::new(),
             plugins: PluginsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// Log level filter (default: "info"; overridden by RUST_LOG or MMCP_LOG_LEVEL)
+    pub level: String,
+    /// Log output format: "text", "pretty", or "json" (overridden by MMCP_LOG_FORMAT)
+    pub format: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            format: "text".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionConfig {
+    /// Delete terminal tasks older than this many days (0 = disabled)
+    pub tasks_max_days: u64,
+    /// Keep at most this many terminal tasks (0 = disabled)
+    pub tasks_max_rows: usize,
+    /// Delete audit_logs older than this many days (0 = disabled)
+    pub audit_max_days: u64,
+    /// Keep at most this many audit_logs rows (0 = disabled)
+    pub audit_max_rows: usize,
+    /// Maximum UTF-8 byte length stored in `tasks.full_output` (0 = unlimited)
+    pub max_full_output_bytes: usize,
+    /// Periodic background cleanup interval in seconds (0 = disabled; minimum effective 60s)
+    pub cleanup_interval_secs: u64,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            tasks_max_days: 14,
+            tasks_max_rows: 5000,
+            audit_max_days: 90,
+            audit_max_rows: 20000,
+            max_full_output_bytes: 524_288, // 512 KiB
+            cleanup_interval_secs: 3600,
         }
     }
 }
@@ -419,6 +471,16 @@ impl AppConfig {
             && !db_path.trim().is_empty()
         {
             self.server.db_path = PathBuf::from(db_path.trim());
+        }
+        if let Ok(log_level) = std::env::var("MMCP_LOG_LEVEL")
+            && !log_level.trim().is_empty()
+        {
+            self.logging.level = log_level.trim().to_string();
+        }
+        if let Ok(log_format) = std::env::var("MMCP_LOG_FORMAT")
+            && !log_format.trim().is_empty()
+        {
+            self.logging.format = log_format.trim().to_string();
         }
     }
 
