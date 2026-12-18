@@ -99,3 +99,28 @@ sites:
     validate_before_reload: "sudo -n nginx -t"
     deploy_cmd: "cd /srv/app && git pull --ff-only && sudo -n systemctl reload nginx"
 ```
+
+## Multi-User RBAC & Per-User `os_user` Mapping
+Define `auth.users` in `config.yaml` to enable multi-user OAuth login (Username + Password), per-user RBAC (`allow_raw_shell`, `allowed_plugins`, `allowed_sites`, `allowed_targets`, `allowed_cwds`, `github_allowed_owners`), task isolation, and OS-level execution via `sudo -n -u <os_user> -H -- ...`:
+```yaml
+auth:
+  mode: "oauth"
+  users:
+    elsa:
+      password_hash: "$argon2id$..."
+      os_user: "elsa"
+      allow_raw_shell: true
+      allowed_plugins: ["core", "shell", "site", "github", "custom"]
+      allowed_sites: ["*"]
+      allowed_targets: ["*"]
+    agents:
+      password_hash: "$argon2id$..."
+      os_user: "agents"
+      allow_raw_shell: false
+      allowed_cwds: ["/srv/agents-workspace"]
+      allowed_plugins: ["core", "site", "github"]
+      allowed_sites: ["staging-app"]
+      allowed_targets: ["local"]
+      github_allowed_owners: ["agents-sandbox"]
+```
+Grant the `mmcp` service account passwordless `sudo` for the target OS users in `/etc/sudoers.d/mmcp` (e.g., `mmcp ALL=(elsa,agents) NOPASSWD: ALL`). In `--stdio` mode, pass `--user <name>` to impersonate a configured user. Leave `auth.users` empty for single-user backward-compatible mode (`default`).

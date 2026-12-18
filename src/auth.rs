@@ -27,7 +27,8 @@ pub struct AuthState {
 }
 
 #[derive(Debug, Clone)]
-pub struct AuthPrincipal {
+pub struct AuthenticatedUser {
+    pub user_id: String,
     pub client_id: String,
     pub scope: String,
 }
@@ -332,6 +333,8 @@ struct AuthorizeForm {
     state: String,
     code_challenge: String,
     code_challenge_method: String,
+    #[serde(default)]
+    username: String,
     password: String,
     #[serde(default)]
     action: String,
@@ -415,6 +418,7 @@ async fn authorize_get(
     };
 
     let client_label = client.client_name.as_deref().unwrap_or(&client.client_id);
+    let multi_user = !state.config.auth.users.is_empty();
     Html(render_authorize_page(
         client_label,
         &client_id,
@@ -423,6 +427,8 @@ async fn authorize_get(
         &oauth_state,
         &code_challenge,
         &code_challenge_method,
+        multi_user,
+        "",
         None,
     ))
     .into_response()
@@ -455,8 +461,29 @@ async fn authorize_post(
         return (StatusCode::BAD_REQUEST, "invalid redirect_uri").into_response();
     }
 
-    if !verify_password(&form.password, &state.config.auth.password_hash) {
+    let multi_user = !state.config.auth.users.is_empty();
+    let authenticated_user_id: Option<String> = if multi_user {
+        let uname = form.username.trim();
+        state
+            .config
+            .auth
+            .users
+            .get(uname)
+            .filter(|ucfg| verify_password(&form.password, &ucfg.password_hash))
+            .map(|_| uname.to_string())
+    } else if verify_password(&form.password, &state.config.auth.password_hash) {
+        Some("default".to_string())
+    } else {
+        None
+    };
+
+    let Some(user_id) = authenticated_user_id else {
         let client_label = client.client_name.as_deref().unwrap_or(&client.client_id);
+        let msg = if multi_user {
+            "Invalid username or password. Please try again."
+        } else {
+            "Invalid password. Please try again."
+        };
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_authorize_page(
@@ -467,11 +494,13 @@ async fn authorize_post(
                 &form.state,
                 &form.code_challenge,
                 &form.code_challenge_method,
-                Some("Invalid password. Please try again."),
+                multi_user,
+                form.username.trim(),
+                Some(msg),
             )),
         )
             .into_response();
-    }
+    };
 
     let code = generate_random_token(32);
     let now = Utc::now().timestamp();
@@ -484,6 +513,7 @@ async fn authorize_post(
     let record = OAuthCode {
         code: code.clone(),
         client_id: form.client_id.clone(),
+        user_id,
         redirect_uri: form.redirect_uri.clone(),
         scope,
         code_challenge: form.code_challenge.clone(),
@@ -690,6 +720,7 @@ fn handle_authorization_code_grant(
         access_token_hash: sha256_hex(&access_token),
         refresh_token_hash: sha256_hex(&refresh_token),
         client_id: auth_code.client_id,
+        user_id: auth_code.user_id,
         scope: auth_code.scope.clone(),
         access_expires_at: now + access_ttl,
         refresh_expires_at: now + refresh_ttl,
@@ -842,7 +873,8 @@ pub async fn bearer_auth_middleware(
 ) -> Response {
     let mode = state.config.auth.mode.as_str();
     if mode == "none" {
-        req.extensions_mut().insert(AuthPrincipal {
+        req.extensions_mut().insert(AuthenticatedUser {
+            user_id: "default".to_string(),
             client_id: "anonymous".to_string(),
             scope: "mcp".to_string(),
         });
@@ -869,7 +901,8 @@ pub async fn bearer_auth_middleware(
         .iter()
         .any(|t| !t.is_empty() && t == token)
     {
-        req.extensions_mut().insert(AuthPrincipal {
+        req.extensions_mut().insert(AuthenticatedUser {
+            user_id: "default".to_string(),
             client_id: "static-token".to_string(),
             scope: "mcp".to_string(),
         });
@@ -882,7 +915,8 @@ pub async fn bearer_auth_middleware(
         if let Ok(Some(rec)) = state.db.find_token_by_access_hash(&token_hash) {
             let now = Utc::now().timestamp();
             if !rec.revoked && rec.access_expires_at > now {
-                req.extensions_mut().insert(AuthPrincipal {
+                req.extensions_mut().insert(AuthenticatedUser {
+                    user_id: rec.user_id,
                     client_id: rec.client_id,
                     scope: rec.scope,
                 });
@@ -962,11 +996,25 @@ fn render_authorize_page(
     state: &str,
     code_challenge: &str,
     code_challenge_method: &str,
+    multi_user: bool,
+    prefill_username: &str,
     error_msg: Option<&str>,
 ) -> String {
     let err_html = error_msg
         .map(|e| format!("<p style=\"color:#c62828;font-weight:600;\">{}</p>", html_escape(e)))
         .unwrap_or_default();
+
+    let username_field = if multi_user {
+        format!(
+            r#"<label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" value="{}" required autofocus />"#,
+            html_escape(prefill_username)
+        )
+    } else {
+        String::new()
+    };
+
+    let pwd_autofocus = if multi_user { "" } else { " autofocus" };
 
     format!(
         r#"<!doctype html>
@@ -981,7 +1029,7 @@ fn render_authorize_page(
     h1 {{ margin-top:0; font-size:1.35rem; }}
     .meta {{ font-size:0.9rem; color:#4b5563; margin-bottom:1.25rem; word-break:break-all; }}
     label {{ display:block; font-weight:600; margin-bottom:0.4rem; }}
-    input[type=password] {{ width:100%; padding:0.65rem; border:1px solid #d1d5db; border-radius:8px; box-sizing:border-box; margin-bottom:1rem; }}
+    input[type=text], input[type=password] {{ width:100%; padding:0.65rem; border:1px solid #d1d5db; border-radius:8px; box-sizing:border-box; margin-bottom:1rem; }}
     .actions {{ display:flex; gap:0.75rem; }}
     button {{ flex:1; padding:0.7rem; border:none; border-radius:8px; font-weight:600; cursor:pointer; }}
     .approve {{ background:#2563eb; color:#fff; }}
@@ -1003,8 +1051,9 @@ fn render_authorize_page(
       <input type="hidden" name="state" value="{state}" />
       <input type="hidden" name="code_challenge" value="{code_challenge}" />
       <input type="hidden" name="code_challenge_method" value="{code_challenge_method}" />
+      {username_field}
       <label for="password">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus />
+      <input id="password" name="password" type="password" autocomplete="current-password" required{pwd_autofocus} />
       <div class="actions">
         <button class="approve" type="submit" name="action" value="approve">Authorize</button>
         <button class="deny" type="submit" name="action" value="deny" formnovalidate>Deny</button>
@@ -1020,6 +1069,8 @@ fn render_authorize_page(
         state = html_escape(state),
         code_challenge = html_escape(code_challenge),
         code_challenge_method = html_escape(code_challenge_method),
+        username_field = username_field,
+        pwd_autofocus = pwd_autofocus,
         err_html = err_html,
     )
 }

@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio::sync::watch;
 
 use crate::auth::{create_static_token, hash_password};
-use crate::config::{AppConfig, TargetKind};
+use crate::config::{AppConfig, TargetKind, validate_os_user};
 use crate::db::Database;
 use crate::mcp::{MmcpServer, build_http_router, serve_stdio};
 use crate::plugins::custom::load_custom_tools;
@@ -53,6 +53,10 @@ pub struct ServeArgs {
     /// Path to YAML configuration file
     #[arg(long, short)]
     pub config: Option<PathBuf>,
+
+    /// Optional configured user name to impersonate in --stdio mode (defaults to "default")
+    #[arg(long)]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -78,6 +82,10 @@ pub struct DoctorArgs {
     /// Path to YAML configuration file
     #[arg(long, short)]
     pub config: Option<PathBuf>,
+
+    /// Optional configured user name to impersonate in --stdio mode (defaults to "default")
+    #[arg(long)]
+    pub user: Option<String>,
 }
 
 pub async fn run_cli(cli: Cli) -> Result<()> {
@@ -97,6 +105,15 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     if let Some(bind) = args.bind {
         cfg.server.bind = bind;
     }
+    let default_user_id = match args.user {
+        Some(ref u) => {
+            if !cfg.auth.users.is_empty() && !cfg.auth.users.contains_key(u) {
+                bail!("unknown user '{u}' in auth.users");
+            }
+            u.clone()
+        }
+        None => "default".to_string(),
+    };
     let config = Arc::new(cfg);
     let db = Database::open(&config.server.db_path)?;
     let policy = Arc::new(PolicyEngine::new(
@@ -104,7 +121,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         config.server.max_output_chars,
     )?);
     let queue = TaskQueue::new(db.clone(), config.clone(), policy);
-    let server = MmcpServer::new(queue.clone())?;
+    let server = MmcpServer::with_options(queue.clone(), None, default_user_id)?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_handle = queue.spawn_worker(shutdown_rx);
@@ -183,10 +200,32 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
     println!("     db_path    : {}", cfg.server.db_path.display());
     println!("     auth.mode  : {}", cfg.auth.mode);
 
-    if cfg.auth.mode == "oauth" && cfg.auth.password_hash.trim().is_empty() {
-        println!("[WARN] auth.mode is 'oauth' but auth.password_hash is empty (run `mmcp auth hash-password`)");
+    if cfg.auth.users.is_empty() {
+        if cfg.auth.mode == "oauth" && cfg.auth.password_hash.trim().is_empty() {
+            println!(
+                "[WARN] auth.mode is 'oauth' (single-user) but auth.password_hash is empty (run `mmcp auth hash-password`)"
+            );
+        } else {
+            println!("[OK] Auth configuration looks valid (single-user mode)");
+        }
     } else {
-        println!("[OK] Auth configuration looks valid");
+        let names: Vec<&str> = cfg.auth.users.keys().map(String::as_str).collect();
+        println!(
+            "[OK] Multi-user RBAC enabled: {} user(s) ({})",
+            cfg.auth.users.len(),
+            names.join(", ")
+        );
+        for (uname, ucfg) in &cfg.auth.users {
+            if ucfg.password_hash.trim().is_empty() {
+                println!("[WARN] user '{uname}' has an empty password_hash");
+            }
+            if let Some(ref os_user) = ucfg.os_user {
+                match validate_os_user(os_user) {
+                    Ok(_) => println!("     user '{uname}': os_user='{os_user}' [OK]"),
+                    Err(e) => println!("[WARN] user '{uname}': invalid os_user: {e}"),
+                }
+            }
+        }
     }
 
     match PolicyEngine::new(&cfg.policy, cfg.server.max_output_chars) {

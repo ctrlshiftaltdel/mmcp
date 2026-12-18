@@ -18,12 +18,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::cors::CorsLayer;
 
-use crate::auth::{AuthState, bearer_auth_middleware, extract_host_authority, oauth_router};
-use crate::config::AppConfig;
+use crate::auth::{
+    AuthState, AuthenticatedUser, bearer_auth_middleware, extract_host_authority, oauth_router,
+};
+use crate::config::{AppConfig, EffectiveUserPolicy};
 use crate::db::Database;
 use crate::plugins::custom::{CustomToolDef, load_custom_tools};
 use crate::plugins::github::{GithubPlugin, build_github_tools, is_github_tool};
-use crate::plugins::site::{build_site_tools, execute_site_tool, is_site_tool};
+use crate::plugins::site::{build_site_tools, execute_site_tool_for_user, is_site_tool};
 use crate::queue::TaskQueue;
 
 #[derive(Clone)]
@@ -31,14 +33,23 @@ pub struct MmcpServer {
     queue: TaskQueue,
     custom_tools: Arc<BTreeMap<String, CustomToolDef>>,
     github: GithubPlugin,
+    default_user_id: String,
 }
 
 impl MmcpServer {
     pub fn new(queue: TaskQueue) -> Result<Self> {
-        Self::with_gh_bin(queue, None)
+        Self::with_options(queue, None, "default".to_string())
     }
 
     pub fn with_gh_bin(queue: TaskQueue, gh_bin: Option<String>) -> Result<Self> {
+        Self::with_options(queue, gh_bin, "default".to_string())
+    }
+
+    pub fn with_options(
+        queue: TaskQueue,
+        gh_bin: Option<String>,
+        default_user_id: String,
+    ) -> Result<Self> {
         let custom_enabled = queue
             .config()
             .plugins
@@ -60,6 +71,7 @@ impl MmcpServer {
             queue,
             custom_tools: Arc::new(custom_tools),
             github: GithubPlugin::new(gh_bin),
+            default_user_id,
         })
     }
 
@@ -67,19 +79,29 @@ impl MmcpServer {
         self.custom_tools.len()
     }
 
-    fn plugin_enabled(&self, name: &str) -> bool {
-        self.queue
-            .config()
-            .plugins
-            .enabled
-            .iter()
-            .any(|p| p == name)
+    fn resolve_user_policy(&self, context: &RequestContext<RoleServer>) -> EffectiveUserPolicy {
+        let user_id = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<AuthenticatedUser>())
+            .map(|u| u.user_id.as_str())
+            .unwrap_or(&self.default_user_id);
+        self.queue.config().effective_user_policy(user_id)
     }
 
     pub fn build_tools(&self) -> Vec<Tool> {
+        let user_policy = self
+            .queue
+            .config()
+            .effective_user_policy(&self.default_user_id);
+        self.build_tools_for_user(&user_policy)
+    }
+
+    pub fn build_tools_for_user(&self, user_policy: &EffectiveUserPolicy) -> Vec<Tool> {
+        let cfg = self.queue.config();
         let mut tools = Vec::new();
 
-        if self.plugin_enabled("shell") && self.queue.policy().allow_raw_shell {
+        if user_policy.plugin_allowed("shell", cfg) && user_policy.allow_raw_shell {
             tools.push(
                 Tool::new(
                     "run_command",
@@ -119,7 +141,7 @@ impl MmcpServer {
             );
         }
 
-        if self.plugin_enabled("core") {
+        if user_policy.plugin_allowed("core", cfg) {
             tools.push(
                 Tool::new(
                     "task_status",
@@ -167,16 +189,18 @@ impl MmcpServer {
             );
         }
 
-        if self.queue.config().plugins.site {
+        if user_policy.plugin_allowed("site", cfg) {
             tools.extend(build_site_tools());
         }
 
-        if self.queue.config().plugins.github {
+        if user_policy.plugin_allowed("github", cfg) {
             tools.extend(build_github_tools());
         }
 
-        for def in self.custom_tools.values() {
-            tools.push(def.to_mcp_tool());
+        if user_policy.plugin_allowed("custom", cfg) {
+            for def in self.custom_tools.values() {
+                tools.push(def.to_mcp_tool());
+            }
         }
 
         tools
@@ -258,9 +282,12 @@ impl ServerHandler for MmcpServer {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.build_tools()))
+        let user_policy = self.resolve_user_policy(&context);
+        Ok(ListToolsResult::with_all_items(
+            self.build_tools_for_user(&user_policy),
+        ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -270,25 +297,45 @@ impl ServerHandler for MmcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, McpError> {
+        let cfg = self.queue.config();
+        let user_policy = self.resolve_user_policy(&context);
+        let uid = user_policy.user_id.as_str();
+        let os_user = user_policy.os_user.as_deref();
+        let user_cwds = user_policy.allowed_cwds.as_deref();
         let tool_name = request.name.as_ref();
+
         match tool_name {
             "run_command" => {
-                if !self.queue.policy().allow_raw_shell {
+                if !user_policy.plugin_allowed("shell", cfg) || !user_policy.allow_raw_shell {
                     return Ok(tool_err(
-                        "raw shell execution is disabled by policy (policy.allow_raw_shell = false)",
+                        "raw shell execution is disabled by policy (allow_raw_shell = false)",
                     ));
                 }
                 let args: CommandArgs = match parse_args(request.arguments) {
                     Ok(a) => a,
                     Err(e) => return Ok(CallToolResponse::Complete(e)),
                 };
+                let effective_target = args
+                    .target
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cfg.policy.default_target);
+                if !user_policy.target_allowed(effective_target) {
+                    return Ok(tool_err(format!(
+                        "user '{uid}' is not allowed to access target '{effective_target}'"
+                    )));
+                }
                 match self
                     .queue
-                    .run_sync(
+                    .run_sync_as(
                         "run_command",
                         "mcp",
+                        uid,
+                        os_user,
+                        user_cwds,
+                        user_policy.allow_raw_shell,
                         &args.command,
                         args.target.as_deref(),
                         args.cwd.as_deref(),
@@ -303,18 +350,32 @@ impl ServerHandler for MmcpServer {
                 }
             }
             "enqueue_command" => {
-                if !self.queue.policy().allow_raw_shell {
+                if !user_policy.plugin_allowed("shell", cfg) || !user_policy.allow_raw_shell {
                     return Ok(tool_err(
-                        "raw shell execution is disabled by policy (policy.allow_raw_shell = false)",
+                        "raw shell execution is disabled by policy (allow_raw_shell = false)",
                     ));
                 }
                 let args: CommandArgs = match parse_args(request.arguments) {
                     Ok(a) => a,
                     Err(e) => return Ok(CallToolResponse::Complete(e)),
                 };
-                match self.queue.enqueue(
+                let effective_target = args
+                    .target
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cfg.policy.default_target);
+                if !user_policy.target_allowed(effective_target) {
+                    return Ok(tool_err(format!(
+                        "user '{uid}' is not allowed to access target '{effective_target}'"
+                    )));
+                }
+                match self.queue.enqueue_as(
                     "enqueue_command",
                     "mcp",
+                    uid,
+                    os_user,
+                    user_cwds,
+                    user_policy.allow_raw_shell,
                     &args.command,
                     args.target.as_deref(),
                     args.cwd.as_deref(),
@@ -324,6 +385,7 @@ impl ServerHandler for MmcpServer {
                 ) {
                     Ok(task) => Ok(json_text_ok(&json!({
                         "task_id": task.id,
+                        "user_id": task.user_id,
                         "status": task.status,
                         "target": task.target,
                         "cwd": task.cwd,
@@ -333,11 +395,19 @@ impl ServerHandler for MmcpServer {
                 }
             }
             "task_status" => {
+                if !user_policy.plugin_allowed("core", cfg) {
+                    return Ok(tool_err(format!(
+                        "user '{uid}' is not allowed to use core task tools"
+                    )));
+                }
                 let args: TaskStatusArgs = match parse_args(request.arguments) {
                     Ok(a) => a,
                     Err(e) => return Ok(CallToolResponse::Complete(e)),
                 };
-                match self.queue.get_task_status(&args.task_id) {
+                match self
+                    .queue
+                    .get_task_status_for_user(&args.task_id, Some(uid))
+                {
                     Ok(Some(mut task)) => {
                         if !args.include_full_output {
                             task.full_output = None;
@@ -349,11 +419,19 @@ impl ServerHandler for MmcpServer {
                 }
             }
             "task_list" => {
+                if !user_policy.plugin_allowed("core", cfg) {
+                    return Ok(tool_err(format!(
+                        "user '{uid}' is not allowed to use core task tools"
+                    )));
+                }
                 let args: TaskListArgs = match parse_args(request.arguments) {
                     Ok(a) => a,
                     Err(e) => return Ok(CallToolResponse::Complete(e)),
                 };
-                match self.queue.list_tasks(args.limit, args.status.as_deref()) {
+                match self
+                    .queue
+                    .list_tasks_for_user(args.limit, args.status.as_deref(), Some(uid))
+                {
                     Ok(mut tasks) => {
                         for t in &mut tasks {
                             t.full_output = None;
@@ -364,11 +442,16 @@ impl ServerHandler for MmcpServer {
                 }
             }
             "task_cancel" => {
+                if !user_policy.plugin_allowed("core", cfg) {
+                    return Ok(tool_err(format!(
+                        "user '{uid}' is not allowed to use core task tools"
+                    )));
+                }
                 let args: TaskCancelArgs = match parse_args(request.arguments) {
                     Ok(a) => a,
                     Err(e) => return Ok(CallToolResponse::Complete(e)),
                 };
-                match self.queue.cancel_task(&args.task_id) {
+                match self.queue.cancel_task_for_user(&args.task_id, Some(uid)) {
                     Ok(cancelled) => Ok(json_text_ok(&json!({
                         "task_id": args.task_id,
                         "cancelled": cancelled
@@ -377,21 +460,27 @@ impl ServerHandler for MmcpServer {
                 }
             }
             other if is_site_tool(other) => {
-                if !self.queue.config().plugins.site {
-                    return Ok(tool_err("site plugin is disabled (plugins.site = false)"));
+                if !user_policy.plugin_allowed("site", cfg) {
+                    return Ok(tool_err(format!(
+                        "site plugin is not permitted for user '{uid}'"
+                    )));
                 }
-                match execute_site_tool(&self.queue, other, request.arguments).await {
+                match execute_site_tool_for_user(&self.queue, other, request.arguments, &user_policy)
+                    .await
+                {
                     Ok(val) => Ok(json_text_ok(&val)),
                     Err(e) => Ok(tool_err(format!("{e:#}"))),
                 }
             }
             other if is_github_tool(other) => {
-                if !self.queue.config().plugins.github {
-                    return Ok(tool_err("github plugin is disabled (plugins.github = false)"));
+                if !user_policy.plugin_allowed("github", cfg) {
+                    return Ok(tool_err(format!(
+                        "github plugin is not permitted for user '{uid}'"
+                    )));
                 }
                 match self
                     .github
-                    .execute_tool(&self.queue, other, request.arguments)
+                    .execute_tool_for_user(&self.queue, other, request.arguments, &user_policy)
                     .await
                 {
                     Ok(val) => Ok(json_text_ok(&val)),
@@ -405,15 +494,33 @@ impl ServerHandler for MmcpServer {
                         None,
                     ));
                 };
+                if !user_policy.plugin_allowed("custom", cfg) {
+                    return Ok(tool_err(format!(
+                        "custom tools are not permitted for user '{uid}'"
+                    )));
+                }
+                let effective_target = def
+                    .target
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cfg.policy.default_target);
+                if !user_policy.target_allowed(effective_target) {
+                    return Ok(tool_err(format!(
+                        "user '{uid}' is not allowed to access target '{effective_target}'"
+                    )));
+                }
                 let cmd = match def.render_command(request.arguments.as_ref()) {
                     Ok(c) => c,
                     Err(e) => return Ok(tool_err(format!("{e:#}"))),
                 };
 
                 if def.run_async {
-                    match self.queue.enqueue_trusted(
+                    match self.queue.enqueue_trusted_as(
                         &def.name,
                         "mcp",
+                        uid,
+                        os_user,
+                        user_cwds,
                         &cmd,
                         def.target.as_deref(),
                         def.cwd.as_deref(),
@@ -422,6 +529,7 @@ impl ServerHandler for MmcpServer {
                     ) {
                         Ok(task) => Ok(json_text_ok(&json!({
                             "task_id": task.id,
+                            "user_id": task.user_id,
                             "status": task.status,
                             "target": task.target,
                             "cwd": task.cwd,
@@ -432,9 +540,12 @@ impl ServerHandler for MmcpServer {
                 } else {
                     match self
                         .queue
-                        .run_trusted_sync(
+                        .run_trusted_sync_as(
                             &def.name,
                             "mcp",
+                            uid,
+                            os_user,
+                            user_cwds,
                             &cmd,
                             def.target.as_deref(),
                             def.cwd.as_deref(),

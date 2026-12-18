@@ -85,6 +85,39 @@ impl TaskQueue {
         timeout_secs: Option<u64>,
         is_raw_shell: bool,
     ) -> Result<RunSyncResult> {
+        self.run_sync_as(
+            tool,
+            client,
+            "default",
+            None,
+            None,
+            self.policy.allow_raw_shell,
+            command,
+            target,
+            cwd,
+            read_only,
+            timeout_secs,
+            is_raw_shell,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_sync_as(
+        &self,
+        tool: &str,
+        client: &str,
+        user_id: &str,
+        os_user: Option<&str>,
+        user_allowed_cwds: Option<&[String]>,
+        allow_raw_shell: bool,
+        command: &str,
+        target: Option<&str>,
+        cwd: Option<&str>,
+        read_only: bool,
+        timeout_secs: Option<u64>,
+        is_raw_shell: bool,
+    ) -> Result<RunSyncResult> {
         let (target_name, target_cfg, effective_cwd) = resolve_target(
             &self.config.targets,
             &self.config.policy.default_target,
@@ -92,8 +125,14 @@ impl TaskQueue {
             cwd,
         )?;
 
-        self.policy
-            .check_shell_command(command, &effective_cwd, target_cfg, is_raw_shell)?;
+        self.policy.check_shell_command_with_overrides(
+            command,
+            &effective_cwd,
+            target_cfg,
+            is_raw_shell,
+            allow_raw_shell,
+            user_allowed_cwds,
+        )?;
 
         let timeout = Duration::from_secs(
             timeout_secs
@@ -109,8 +148,16 @@ impl TaskQueue {
         };
 
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let output = run_target_command(target_cfg, command, &effective_cwd, timeout, cancel_rx, |_| {})
-            .await?;
+        let output = run_target_command(
+            target_cfg,
+            command,
+            &effective_cwd,
+            timeout,
+            cancel_rx,
+            os_user,
+            |_| {},
+        )
+        .await?;
 
         let stdout = self.policy.sanitize_and_truncate(&output.stdout);
         let stderr = self.policy.sanitize_and_truncate(&output.stderr);
@@ -121,8 +168,9 @@ impl TaskQueue {
             "cwd": effective_cwd,
             "read_only": read_only,
         });
-        let _ = self.record_audit(
+        let _ = self.record_audit_for_user(
             client,
+            user_id,
             tool,
             &args_json.to_string(),
             &target_name,
@@ -155,6 +203,38 @@ impl TaskQueue {
         timeout_secs: Option<u64>,
         is_raw_shell: bool,
     ) -> Result<TaskRecord> {
+        self.enqueue_as(
+            tool,
+            client,
+            "default",
+            None,
+            None,
+            self.policy.allow_raw_shell,
+            command,
+            target,
+            cwd,
+            read_only,
+            timeout_secs,
+            is_raw_shell,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_as(
+        &self,
+        tool: &str,
+        client: &str,
+        user_id: &str,
+        os_user: Option<&str>,
+        user_allowed_cwds: Option<&[String]>,
+        allow_raw_shell: bool,
+        command: &str,
+        target: Option<&str>,
+        cwd: Option<&str>,
+        read_only: bool,
+        timeout_secs: Option<u64>,
+        is_raw_shell: bool,
+    ) -> Result<TaskRecord> {
         let (target_name, target_cfg, effective_cwd) = resolve_target(
             &self.config.targets,
             &self.config.policy.default_target,
@@ -162,8 +242,14 @@ impl TaskQueue {
             cwd,
         )?;
 
-        self.policy
-            .check_shell_command(command, &effective_cwd, target_cfg, is_raw_shell)?;
+        self.policy.check_shell_command_with_overrides(
+            command,
+            &effective_cwd,
+            target_cfg,
+            is_raw_shell,
+            allow_raw_shell,
+            user_allowed_cwds,
+        )?;
 
         let task_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
@@ -173,6 +259,8 @@ impl TaskQueue {
 
         let task = TaskRecord {
             id: task_id,
+            user_id: user_id.to_string(),
+            os_user: os_user.map(ToString::to_string),
             tool: tool.to_string(),
             target: target_name.clone(),
             cwd: effective_cwd,
@@ -200,15 +288,21 @@ impl TaskQueue {
             "cwd": task.cwd,
             "read_only": read_only,
         });
-        let _ = self.record_audit(client, tool, &args_json.to_string(), &target_name, None, 0);
+        let _ = self.record_audit_for_user(
+            client,
+            user_id,
+            tool,
+            &args_json.to_string(),
+            &target_name,
+            None,
+            0,
+        );
 
         self.notify.notify_one();
         Ok(task)
     }
 
     /// Trusted internal sync execution for declarative plugins (`site_*`, `tools.d/*.yaml`).
-    /// Still works when `policy.allow_raw_shell == false` while enforcing per-`(target, cwd)`
-    /// write locks, `read_only` fast path, cwd policy, secret redaction, output truncation, and audit logs.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_trusted_sync(
         &self,
@@ -220,9 +314,42 @@ impl TaskQueue {
         read_only: bool,
         timeout_secs: Option<u64>,
     ) -> Result<RunSyncResult> {
-        self.run_sync(
+        self.run_trusted_sync_as(
             tool,
             client,
+            "default",
+            None,
+            None,
+            command,
+            target,
+            cwd,
+            read_only,
+            timeout_secs,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_trusted_sync_as(
+        &self,
+        tool: &str,
+        client: &str,
+        user_id: &str,
+        os_user: Option<&str>,
+        user_allowed_cwds: Option<&[String]>,
+        command: &str,
+        target: Option<&str>,
+        cwd: Option<&str>,
+        read_only: bool,
+        timeout_secs: Option<u64>,
+    ) -> Result<RunSyncResult> {
+        self.run_sync_as(
+            tool,
+            client,
+            user_id,
+            os_user,
+            user_allowed_cwds,
+            true,
             command,
             target,
             cwd,
@@ -234,8 +361,6 @@ impl TaskQueue {
     }
 
     /// Trusted internal async enqueue for declarative plugins (`site_deploy`, `tools.d/*.yaml`).
-    /// Still works when `policy.allow_raw_shell == false` while enforcing per-`(target, cwd)`
-    /// write locks, cwd policy, secret redaction, output truncation, and audit logs.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_trusted(
         &self,
@@ -247,9 +372,41 @@ impl TaskQueue {
         read_only: bool,
         timeout_secs: Option<u64>,
     ) -> Result<TaskRecord> {
-        self.enqueue(
+        self.enqueue_trusted_as(
             tool,
             client,
+            "default",
+            None,
+            None,
+            command,
+            target,
+            cwd,
+            read_only,
+            timeout_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_trusted_as(
+        &self,
+        tool: &str,
+        client: &str,
+        user_id: &str,
+        os_user: Option<&str>,
+        user_allowed_cwds: Option<&[String]>,
+        command: &str,
+        target: Option<&str>,
+        cwd: Option<&str>,
+        read_only: bool,
+        timeout_secs: Option<u64>,
+    ) -> Result<TaskRecord> {
+        self.enqueue_as(
+            tool,
+            client,
+            user_id,
+            os_user,
+            user_allowed_cwds,
+            true,
             command,
             target,
             cwd,
@@ -263,19 +420,42 @@ impl TaskQueue {
         self.db.get_task(task_id)
     }
 
+    pub fn get_task_status_for_user(
+        &self,
+        task_id: &str,
+        user_id: Option<&str>,
+    ) -> Result<Option<TaskRecord>> {
+        self.db.get_task_for_user(task_id, user_id)
+    }
+
     pub fn list_tasks(&self, limit: usize, status: Option<&str>) -> Result<Vec<TaskRecord>> {
         self.db.list_tasks(limit.clamp(1, 200), status)
     }
 
+    pub fn list_tasks_for_user(
+        &self,
+        limit: usize,
+        status: Option<&str>,
+        user_id: Option<&str>,
+    ) -> Result<Vec<TaskRecord>> {
+        self.db
+            .list_tasks_for_user(limit.clamp(1, 200), status, user_id)
+    }
+
     pub fn cancel_task(&self, task_id: &str) -> Result<bool> {
+        self.cancel_task_for_user(task_id, None)
+    }
+
+    pub fn cancel_task_for_user(&self, task_id: &str, user_id: Option<&str>) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
-        let updated = self.db.mark_task_cancelled(task_id, &now)?;
-        if let Some(tx) = self
-            .active_cancels
-            .lock()
-            .expect("active_cancels mutex poisoned")
-            .get(task_id)
-            .cloned()
+        let updated = self.db.mark_task_cancelled_for_user(task_id, &now, user_id)?;
+        if updated
+            && let Some(tx) = self
+                .active_cancels
+                .lock()
+                .expect("active_cancels mutex poisoned")
+                .get(task_id)
+                .cloned()
         {
             let _ = tx.send(true);
             return Ok(true);
@@ -292,12 +472,27 @@ impl TaskQueue {
         exit_code: Option<i32>,
         duration_ms: i64,
     ) -> Result<()> {
+        self.record_audit_for_user(client, "default", tool, raw_args, target, exit_code, duration_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit_for_user(
+        &self,
+        client: &str,
+        user_id: &str,
+        tool: &str,
+        raw_args: &str,
+        target: &str,
+        exit_code: Option<i32>,
+        duration_ms: i64,
+    ) -> Result<()> {
         let mut hasher = Sha256::new();
         hasher.update(raw_args.as_bytes());
         let args_hash = hex::encode(hasher.finalize());
         let entry = AuditLogEntry {
             timestamp: Utc::now().to_rfc3339(),
             client: client.to_string(),
+            user_id: user_id.to_string(),
             tool: tool.to_string(),
             args_hash,
             target: target.to_string(),
@@ -405,6 +600,7 @@ impl TaskQueue {
             &task.cwd,
             timeout,
             cancel_rx,
+            task.os_user.as_deref(),
             move |pid| {
                 let _ = db_for_pid.update_task_pid(&task_id_for_pid, pid as i64);
             },
@@ -452,8 +648,9 @@ impl TaskQueue {
                     &finished_at,
                 );
 
-                let _ = self.record_audit(
+                let _ = self.record_audit_for_user(
                     "worker",
+                    &task.user_id,
                     &task.tool,
                     &task.command,
                     &task.target,

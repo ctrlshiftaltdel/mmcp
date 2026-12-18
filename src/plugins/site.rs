@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::config::{SiteConfig, SiteKind};
+use crate::config::{EffectiveUserPolicy, SiteConfig, SiteKind};
 use crate::queue::TaskQueue;
 use crate::targets::shell_single_quote;
 
@@ -373,7 +373,20 @@ pub async fn execute_site_tool(
     tool_name: &str,
     arguments: Option<JsonObject>,
 ) -> Result<Value> {
+    let default_policy = queue.config().effective_user_policy("default");
+    execute_site_tool_for_user(queue, tool_name, arguments, &default_policy).await
+}
+
+pub async fn execute_site_tool_for_user(
+    queue: &TaskQueue,
+    tool_name: &str,
+    arguments: Option<JsonObject>,
+    user_policy: &EffectiveUserPolicy,
+) -> Result<Value> {
     let args_val = Value::Object(arguments.unwrap_or_default());
+    let uid = &user_policy.user_id;
+    let os_user = user_policy.os_user.as_deref();
+    let user_cwds = user_policy.allowed_cwds.as_deref();
 
     match tool_name {
         "site_list" => {
@@ -381,6 +394,9 @@ pub async fn execute_site_tool(
                 .config()
                 .sites
                 .iter()
+                .filter(|(name, cfg)| {
+                    user_policy.site_allowed(name) && user_policy.target_allowed(&cfg.target)
+                })
                 .map(|(name, cfg)| SiteSummary {
                     name: name.clone(),
                     target: cfg.target.clone(),
@@ -397,12 +413,24 @@ pub async fn execute_site_tool(
         }
         "site_status" => {
             let args: SiteNameArgs = serde_json::from_value(args_val)?;
+            if !user_policy.site_allowed(&args.site) {
+                bail!("user '{uid}' is not allowed to access site '{}'", args.site);
+            }
             let site = lookup_site(queue, &args.site)?;
+            if !user_policy.target_allowed(&site.target) {
+                bail!(
+                    "user '{uid}' is not allowed to access target '{}'",
+                    site.target
+                );
+            }
             let status_cmd = build_status_command(site)?;
             let status_res = queue
-                .run_trusted_sync(
+                .run_trusted_sync_as(
                     "site_status",
                     "mcp",
+                    uid,
+                    os_user,
+                    user_cwds,
                     &status_cmd,
                     Some(&site.target),
                     site.cwd.as_deref(),
@@ -414,9 +442,12 @@ pub async fn execute_site_tool(
             let health = if let Some(ref url) = site.health_url {
                 let health_cmd = build_health_command(url)?;
                 let health_res = queue
-                    .run_trusted_sync(
+                    .run_trusted_sync_as(
                         "site_status",
                         "mcp",
+                        uid,
+                        os_user,
+                        user_cwds,
                         &health_cmd,
                         Some(&site.target),
                         site.cwd.as_deref(),
@@ -448,13 +479,25 @@ pub async fn execute_site_tool(
         }
         "site_logs" => {
             let args: SiteLogsArgs = serde_json::from_value(args_val)?;
+            if !user_policy.site_allowed(&args.site) {
+                bail!("user '{uid}' is not allowed to access site '{}'", args.site);
+            }
             let site = lookup_site(queue, &args.site)?;
+            if !user_policy.target_allowed(&site.target) {
+                bail!(
+                    "user '{uid}' is not allowed to access target '{}'",
+                    site.target
+                );
+            }
             let lines = validate_lines(args.lines)?;
             let cmd = build_logs_command(site, lines, args.since.as_deref())?;
             let res = queue
-                .run_trusted_sync(
+                .run_trusted_sync_as(
                     "site_logs",
                     "mcp",
+                    uid,
+                    os_user,
+                    user_cwds,
                     &cmd,
                     Some(&site.target),
                     site.cwd.as_deref(),
@@ -475,17 +518,29 @@ pub async fn execute_site_tool(
         }
         "site_control" => {
             let args: SiteControlArgs = serde_json::from_value(args_val)?;
+            if !user_policy.site_allowed(&args.site) {
+                bail!("user '{uid}' is not allowed to access site '{}'", args.site);
+            }
             let action = validate_action(&args.action)?;
             let site = lookup_site(queue, &args.site)?;
+            if !user_policy.target_allowed(&site.target) {
+                bail!(
+                    "user '{uid}' is not allowed to access target '{}'",
+                    site.target
+                );
+            }
 
             let mut validation_result = None;
             if action == "reload"
                 && let Some(val_cmd) = build_validate_before_reload_command(site)
             {
                 let vres = queue
-                    .run_trusted_sync(
+                    .run_trusted_sync_as(
                         "site_control",
                         "mcp",
+                        uid,
+                        os_user,
+                        user_cwds,
                         &val_cmd,
                         Some(&site.target),
                         site.cwd.as_deref(),
@@ -512,9 +567,12 @@ pub async fn execute_site_tool(
 
             let cmd = build_control_command(site, action)?;
             let res = queue
-                .run_trusted_sync(
+                .run_trusted_sync_as(
                     "site_control",
                     "mcp",
+                    uid,
+                    os_user,
+                    user_cwds,
                     &cmd,
                     Some(&site.target),
                     site.cwd.as_deref(),
@@ -536,7 +594,16 @@ pub async fn execute_site_tool(
         }
         "site_deploy" => {
             let args: SiteDeployArgs = serde_json::from_value(args_val)?;
+            if !user_policy.site_allowed(&args.site) {
+                bail!("user '{uid}' is not allowed to access site '{}'", args.site);
+            }
             let site = lookup_site(queue, &args.site)?;
+            if !user_policy.target_allowed(&site.target) {
+                bail!(
+                    "user '{uid}' is not allowed to access target '{}'",
+                    site.target
+                );
+            }
             let deploy_cmd = site
                 .deploy_cmd
                 .as_deref()
@@ -546,9 +613,12 @@ pub async fn execute_site_tool(
                 })?;
 
             if args.async_mode {
-                let task = queue.enqueue_trusted(
+                let task = queue.enqueue_trusted_as(
                     "site_deploy",
                     "mcp",
+                    uid,
+                    os_user,
+                    user_cwds,
                     deploy_cmd,
                     Some(&site.target),
                     site.cwd.as_deref(),
@@ -566,9 +636,12 @@ pub async fn execute_site_tool(
                 }))
             } else {
                 let res = queue
-                    .run_trusted_sync(
+                    .run_trusted_sync_as(
                         "site_deploy",
                         "mcp",
+                        uid,
+                        os_user,
+                        user_cwds,
                         deploy_cmd,
                         Some(&site.target),
                         site.cwd.as_deref(),

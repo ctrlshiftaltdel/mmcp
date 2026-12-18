@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
+    pub user_id: String,
+    pub os_user: Option<String>,
     pub tool: String,
     pub target: String,
     pub cwd: String,
@@ -43,6 +45,7 @@ pub struct OAuthClient {
 pub struct OAuthCode {
     pub code: String,
     pub client_id: String,
+    pub user_id: String,
     pub redirect_uri: String,
     pub scope: String,
     pub code_challenge: String,
@@ -56,6 +59,7 @@ pub struct OAuthToken {
     pub access_token_hash: String,
     pub refresh_token_hash: String,
     pub client_id: String,
+    pub user_id: String,
     pub scope: String,
     pub access_expires_at: i64,
     pub refresh_expires_at: i64,
@@ -64,10 +68,11 @@ pub struct OAuthToken {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditLogEntry {
     pub timestamp: String,
     pub client: String,
+    pub user_id: String,
     pub tool: String,
     pub args_hash: String,
     pub target: String,
@@ -108,6 +113,8 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL DEFAULT 'default',
+                os_user TEXT,
                 tool TEXT NOT NULL,
                 target TEXT NOT NULL,
                 cwd TEXT NOT NULL,
@@ -143,6 +150,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS oauth_codes (
                 code TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT 'default',
                 redirect_uri TEXT NOT NULL,
                 scope TEXT NOT NULL,
                 code_challenge TEXT NOT NULL,
@@ -155,6 +163,7 @@ impl Database {
                 access_token_hash TEXT PRIMARY KEY,
                 refresh_token_hash TEXT NOT NULL UNIQUE,
                 client_id TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT 'default',
                 scope TEXT NOT NULL,
                 access_expires_at INTEGER NOT NULL,
                 refresh_expires_at INTEGER NOT NULL,
@@ -170,6 +179,7 @@ impl Database {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp TEXT NOT NULL,
                 client TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT 'default',
                 tool TEXT NOT NULL,
                 args_hash TEXT NOT NULL,
                 target TEXT NOT NULL,
@@ -180,21 +190,57 @@ impl Database {
         )
         .context("failed to initialize sqlite schema")?;
 
+        Self::migrate_schema(&conn)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Idempotently adds columns introduced in later phases to existing SQLite databases.
+    fn migrate_schema(conn: &Connection) -> Result<()> {
+        let migrations = [
+            ("tasks", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("tasks", "os_user", "TEXT"),
+            ("oauth_codes", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("oauth_tokens", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("audit_logs", "user_id", "TEXT NOT NULL DEFAULT 'default'"),
+        ];
+
+        for (table, col, col_def) in migrations {
+            if !Self::table_has_column(conn, table, col)? {
+                let sql = format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}");
+                conn.execute(&sql, []).with_context(|| {
+                    format!("failed to migrate table '{table}' adding column '{col}'")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn table_has_column(conn: &Connection, table: &str, col_name: &str) -> Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for row in rows {
+            if row? == col_name {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn insert_task(&self, task: &TaskRecord) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "INSERT INTO tasks (
-                id, tool, target, cwd, read_only, timeout_secs, status, command,
+                id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
                 stdout_tail, stderr_tail, full_output, exit_code, error_message,
                 created_at, started_at, finished_at, pid
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 task.id,
+                task.user_id,
+                task.os_user,
                 task.tool,
                 task.target,
                 task.cwd,
@@ -217,41 +263,92 @@ impl Database {
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<TaskRecord>> {
+        self.get_task_for_user(id, None)
+    }
+
+    pub fn get_task_for_user(&self, id: &str, user_id: Option<&str>) -> Result<Option<TaskRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, tool, target, cwd, read_only, timeout_secs, status, command,
-                    stdout_tail, stderr_tail, full_output, exit_code, error_message,
-                    created_at, started_at, finished_at, pid
-             FROM tasks WHERE id = ?1",
-        )?;
-        let rec = stmt.query_row(params![id], Self::row_to_task).optional()?;
+        let rec = if let Some(uid) = user_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
+                        stdout_tail, stderr_tail, full_output, exit_code, error_message,
+                        created_at, started_at, finished_at, pid
+                 FROM tasks WHERE id = ?1 AND user_id = ?2",
+            )?;
+            stmt.query_row(params![id, uid], Self::row_to_task)
+                .optional()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
+                        stdout_tail, stderr_tail, full_output, exit_code, error_message,
+                        created_at, started_at, finished_at, pid
+                 FROM tasks WHERE id = ?1",
+            )?;
+            stmt.query_row(params![id], Self::row_to_task).optional()?
+        };
         Ok(rec)
     }
 
     pub fn list_tasks(&self, limit: usize, status: Option<&str>) -> Result<Vec<TaskRecord>> {
+        self.list_tasks_for_user(limit, status, None)
+    }
+
+    pub fn list_tasks_for_user(
+        &self,
+        limit: usize,
+        status: Option<&str>,
+        user_id: Option<&str>,
+    ) -> Result<Vec<TaskRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut results = Vec::new();
-        if let Some(st) = status {
-            let mut stmt = conn.prepare(
-                "SELECT id, tool, target, cwd, read_only, timeout_secs, status, command,
-                        stdout_tail, stderr_tail, full_output, exit_code, error_message,
-                        created_at, started_at, finished_at, pid
-                 FROM tasks WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![st, limit as i64], Self::row_to_task)?;
-            for row in rows {
-                results.push(row?);
+        match (status, user_id) {
+            (Some(st), Some(uid)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
+                            stdout_tail, stderr_tail, full_output, exit_code, error_message,
+                            created_at, started_at, finished_at, pid
+                     FROM tasks WHERE status = ?1 AND user_id = ?2 ORDER BY created_at DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![st, uid, limit as i64], Self::row_to_task)?;
+                for row in rows {
+                    results.push(row?);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, tool, target, cwd, read_only, timeout_secs, status, command,
-                        stdout_tail, stderr_tail, full_output, exit_code, error_message,
-                        created_at, started_at, finished_at, pid
-                 FROM tasks ORDER BY created_at DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![limit as i64], Self::row_to_task)?;
-            for row in rows {
-                results.push(row?);
+            (Some(st), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
+                            stdout_tail, stderr_tail, full_output, exit_code, error_message,
+                            created_at, started_at, finished_at, pid
+                     FROM tasks WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![st, limit as i64], Self::row_to_task)?;
+                for row in rows {
+                    results.push(row?);
+                }
+            }
+            (None, Some(uid)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
+                            stdout_tail, stderr_tail, full_output, exit_code, error_message,
+                            created_at, started_at, finished_at, pid
+                     FROM tasks WHERE user_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![uid, limit as i64], Self::row_to_task)?;
+                for row in rows {
+                    results.push(row?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
+                            stdout_tail, stderr_tail, full_output, exit_code, error_message,
+                            created_at, started_at, finished_at, pid
+                     FROM tasks ORDER BY created_at DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], Self::row_to_task)?;
+                for row in rows {
+                    results.push(row?);
+                }
             }
         }
         Ok(results)
@@ -260,7 +357,7 @@ impl Database {
     pub fn claim_next_queued_task(&self, started_at: &str) -> Result<Option<TaskRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, tool, target, cwd, read_only, timeout_secs, status, command,
+            "SELECT id, user_id, os_user, tool, target, cwd, read_only, timeout_secs, status, command,
                     stdout_tail, stderr_tail, full_output, exit_code, error_message,
                     created_at, started_at, finished_at, pid
              FROM tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1",
@@ -324,37 +421,59 @@ impl Database {
     }
 
     pub fn mark_task_cancelled(&self, id: &str, finished_at: &str) -> Result<bool> {
+        self.mark_task_cancelled_for_user(id, finished_at, None)
+    }
+
+    pub fn mark_task_cancelled_for_user(
+        &self,
+        id: &str,
+        finished_at: &str,
+        user_id: Option<&str>,
+    ) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let rows = conn.execute(
-            "UPDATE tasks
-             SET status = 'cancelled',
-                 error_message = COALESCE(error_message, 'cancelled by user'),
-                 finished_at = ?1
-             WHERE id = ?2 AND status IN ('queued', 'running')",
-            params![finished_at, id],
-        )?;
+        let rows = if let Some(uid) = user_id {
+            conn.execute(
+                "UPDATE tasks
+                 SET status = 'cancelled',
+                     error_message = COALESCE(error_message, 'cancelled by user'),
+                     finished_at = ?1
+                 WHERE id = ?2 AND user_id = ?3 AND status IN ('queued', 'running')",
+                params![finished_at, id, uid],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE tasks
+                 SET status = 'cancelled',
+                     error_message = COALESCE(error_message, 'cancelled by user'),
+                     finished_at = ?1
+                 WHERE id = ?2 AND status IN ('queued', 'running')",
+                params![finished_at, id],
+            )?
+        };
         Ok(rows > 0)
     }
 
     fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         Ok(TaskRecord {
             id: row.get(0)?,
-            tool: row.get(1)?,
-            target: row.get(2)?,
-            cwd: row.get(3)?,
-            read_only: row.get::<_, i64>(4)? != 0,
-            timeout_secs: row.get::<_, i64>(5)? as u64,
-            status: row.get(6)?,
-            command: row.get(7)?,
-            stdout_tail: row.get(8)?,
-            stderr_tail: row.get(9)?,
-            full_output: row.get(10)?,
-            exit_code: row.get(11)?,
-            error_message: row.get(12)?,
-            created_at: row.get(13)?,
-            started_at: row.get(14)?,
-            finished_at: row.get(15)?,
-            pid: row.get(16)?,
+            user_id: row.get(1)?,
+            os_user: row.get(2)?,
+            tool: row.get(3)?,
+            target: row.get(4)?,
+            cwd: row.get(5)?,
+            read_only: row.get::<_, i64>(6)? != 0,
+            timeout_secs: row.get::<_, i64>(7)? as u64,
+            status: row.get(8)?,
+            command: row.get(9)?,
+            stdout_tail: row.get(10)?,
+            stderr_tail: row.get(11)?,
+            full_output: row.get(12)?,
+            exit_code: row.get(13)?,
+            error_message: row.get(14)?,
+            created_at: row.get(15)?,
+            started_at: row.get(16)?,
+            finished_at: row.get(17)?,
+            pid: row.get(18)?,
         })
     }
 
@@ -438,12 +557,13 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "INSERT INTO oauth_codes (
-                code, client_id, redirect_uri, scope,
+                code, client_id, user_id, redirect_uri, scope,
                 code_challenge, code_challenge_method, expires_at, used
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 code.code,
                 code.client_id,
+                code.user_id,
                 code.redirect_uri,
                 code.scope,
                 code.code_challenge,
@@ -458,7 +578,7 @@ impl Database {
     pub fn consume_oauth_code(&self, code: &str) -> Result<Option<OAuthCode>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT code, client_id, redirect_uri, scope,
+            "SELECT code, client_id, user_id, redirect_uri, scope,
                     code_challenge, code_challenge_method, expires_at, used
              FROM oauth_codes WHERE code = ?1",
         )?;
@@ -467,12 +587,13 @@ impl Database {
                 Ok(OAuthCode {
                     code: row.get(0)?,
                     client_id: row.get(1)?,
-                    redirect_uri: row.get(2)?,
-                    scope: row.get(3)?,
-                    code_challenge: row.get(4)?,
-                    code_challenge_method: row.get(5)?,
-                    expires_at: row.get(6)?,
-                    used: row.get::<_, i64>(7)? != 0,
+                    user_id: row.get(2)?,
+                    redirect_uri: row.get(3)?,
+                    scope: row.get(4)?,
+                    code_challenge: row.get(5)?,
+                    code_challenge_method: row.get(6)?,
+                    expires_at: row.get(7)?,
+                    used: row.get::<_, i64>(8)? != 0,
                 })
             })
             .optional()?;
@@ -494,13 +615,14 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "INSERT INTO oauth_tokens (
-                access_token_hash, refresh_token_hash, client_id, scope,
+                access_token_hash, refresh_token_hash, client_id, user_id, scope,
                 access_expires_at, refresh_expires_at, revoked, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 token.access_token_hash,
                 token.refresh_token_hash,
                 token.client_id,
+                token.user_id,
                 token.scope,
                 token.access_expires_at,
                 token.refresh_expires_at,
@@ -515,7 +637,7 @@ impl Database {
     pub fn find_token_by_access_hash(&self, access_hash: &str) -> Result<Option<OAuthToken>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT access_token_hash, refresh_token_hash, client_id, scope,
+            "SELECT access_token_hash, refresh_token_hash, client_id, user_id, scope,
                     access_expires_at, refresh_expires_at, revoked, created_at, updated_at
              FROM oauth_tokens WHERE access_token_hash = ?1",
         )?;
@@ -528,7 +650,7 @@ impl Database {
     pub fn find_token_by_refresh_hash(&self, refresh_hash: &str) -> Result<Option<OAuthToken>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT access_token_hash, refresh_token_hash, client_id, scope,
+            "SELECT access_token_hash, refresh_token_hash, client_id, user_id, scope,
                     access_expires_at, refresh_expires_at, revoked, created_at, updated_at
              FROM oauth_tokens WHERE refresh_token_hash = ?1",
         )?;
@@ -539,7 +661,7 @@ impl Database {
     }
 
     /// Replaces the access token hash and extends both access & refresh expiry while keeping
-    /// the EXACT SAME refresh_token_hash (non-rotating persistent refresh token).
+    /// the EXACT SAME refresh_token_hash and user_id (non-rotating persistent refresh token).
     pub fn refresh_oauth_token(
         &self,
         refresh_hash: &str,
@@ -583,12 +705,13 @@ impl Database {
             access_token_hash: row.get(0)?,
             refresh_token_hash: row.get(1)?,
             client_id: row.get(2)?,
-            scope: row.get(3)?,
-            access_expires_at: row.get(4)?,
-            refresh_expires_at: row.get(5)?,
-            revoked: row.get::<_, i64>(6)? != 0,
-            created_at: row.get(7)?,
-            updated_at: row.get(8)?,
+            user_id: row.get(3)?,
+            scope: row.get(4)?,
+            access_expires_at: row.get(5)?,
+            refresh_expires_at: row.get(6)?,
+            revoked: row.get::<_, i64>(7)? != 0,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
         })
     }
 
@@ -598,11 +721,12 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "INSERT INTO audit_logs (
-                timestamp, client, tool, args_hash, target, exit_code, duration_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                timestamp, client, user_id, tool, args_hash, target, exit_code, duration_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 entry.timestamp,
                 entry.client,
+                entry.user_id,
                 entry.tool,
                 entry.args_hash,
                 entry.target,
@@ -617,5 +741,30 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))?;
         Ok(count)
+    }
+
+    pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT timestamp, client, user_id, tool, args_hash, target, exit_code, duration_ms
+             FROM audit_logs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(AuditLogEntry {
+                timestamp: row.get(0)?,
+                client: row.get(1)?,
+                user_id: row.get(2)?,
+                tool: row.get(3)?,
+                args_hash: row.get(4)?,
+                target: row.get(5)?,
+                exit_code: row.get(6)?,
+                duration_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }

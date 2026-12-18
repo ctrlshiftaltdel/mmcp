@@ -65,7 +65,26 @@ impl PolicyEngine {
         target: &TargetConfig,
         is_raw_shell: bool,
     ) -> Result<()> {
-        if is_raw_shell && !self.allow_raw_shell {
+        self.check_shell_command_with_overrides(
+            command,
+            cwd,
+            target,
+            is_raw_shell,
+            self.allow_raw_shell,
+            None,
+        )
+    }
+
+    pub fn check_shell_command_with_overrides(
+        &self,
+        command: &str,
+        cwd: &str,
+        target: &TargetConfig,
+        is_raw_shell: bool,
+        allow_raw_shell: bool,
+        user_allowed_cwds: Option<&[String]>,
+    ) -> Result<()> {
+        if is_raw_shell && !allow_raw_shell {
             bail!("raw shell execution is disabled by policy (policy.allow_raw_shell = false)");
         }
 
@@ -75,17 +94,30 @@ impl PolicyEngine {
             }
         }
 
-        self.check_cwd(cwd, target)?;
+        self.check_cwd_with_override(cwd, target, user_allowed_cwds)?;
         Ok(())
     }
 
     pub fn check_cwd(&self, cwd: &str, target: &TargetConfig) -> Result<()> {
-        if target.allowed_cwds.is_empty() {
+        self.check_cwd_with_override(cwd, target, None)
+    }
+
+    pub fn check_cwd_with_override(
+        &self,
+        cwd: &str,
+        target: &TargetConfig,
+        user_allowed_cwds: Option<&[String]>,
+    ) -> Result<()> {
+        let allowed_list: &[String] = match user_allowed_cwds {
+            Some(list) => list,
+            None => &target.allowed_cwds,
+        };
+        if allowed_list.is_empty() {
             return Ok(());
         }
 
         let candidate = normalize_path_for_check(Path::new(cwd));
-        for allowed in &target.allowed_cwds {
+        for allowed in allowed_list {
             let prefix = normalize_path_for_check(Path::new(allowed));
             if candidate.starts_with(&prefix) {
                 return Ok(());
@@ -95,7 +127,7 @@ impl PolicyEngine {
         bail!(
             "cwd '{}' is not permitted; allowed prefixes: {:?}",
             cwd,
-            target.allowed_cwds
+            allowed_list
         );
     }
 

@@ -6,7 +6,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::config::{TargetConfig, TargetKind};
+use crate::config::{TargetConfig, TargetKind, validate_os_user};
 
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -28,13 +28,14 @@ pub async fn run_target_command<F>(
     cwd: &str,
     timeout: Duration,
     mut cancel_rx: watch::Receiver<bool>,
+    os_user: Option<&str>,
     on_pid: F,
 ) -> Result<CommandOutput>
 where
     F: FnOnce(u32),
 {
     let started = Instant::now();
-    let mut cmd = build_command(target, command, cwd)?;
+    let mut cmd = build_command(target, command, cwd, os_user)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -116,12 +117,52 @@ where
     })
 }
 
-fn build_command(target: &TargetConfig, command: &str, cwd: &str) -> Result<Command> {
+/// Pure helper returning `(program, argv)` for local command execution,
+/// wrapping with `sudo -n -u <os_user> -H -- sh -c <cmd>` when `os_user` is `Some`.
+pub fn build_local_command_spec(
+    target: &TargetConfig,
+    command: &str,
+    os_user: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    if let Some(u) = os_user {
+        let safe_user = validate_os_user(u)?;
+        let shell = match target.shell.as_deref() {
+            None | Some("/bin/sh") | Some("") => "sh",
+            Some(custom) => custom,
+        };
+        Ok((
+            "sudo".to_string(),
+            vec![
+                "-n".to_string(),
+                "-u".to_string(),
+                safe_user.to_string(),
+                "-H".to_string(),
+                "--".to_string(),
+                shell.to_string(),
+                "-c".to_string(),
+                command.to_string(),
+            ],
+        ))
+    } else {
+        let shell = target.shell.as_deref().unwrap_or("/bin/sh");
+        Ok((
+            shell.to_string(),
+            vec!["-c".to_string(), command.to_string()],
+        ))
+    }
+}
+
+fn build_command(
+    target: &TargetConfig,
+    command: &str,
+    cwd: &str,
+    os_user: Option<&str>,
+) -> Result<Command> {
     match target.kind {
         TargetKind::Local => {
-            let shell = target.shell.as_deref().unwrap_or("/bin/sh");
-            let mut cmd = Command::new(shell);
-            cmd.arg("-c").arg(command);
+            let (program, args) = build_local_command_spec(target, command, os_user)?;
+            let mut cmd = Command::new(program);
+            cmd.args(args);
             if !cwd.is_empty() {
                 cmd.current_dir(cwd);
             }

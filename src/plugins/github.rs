@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::config::PolicyConfig;
+use crate::config::{EffectiveUserPolicy, PolicyConfig, validate_os_user};
 use crate::queue::TaskQueue;
 
 pub const GITHUB_TOOL_NAMES: &[&str] = &[
@@ -115,9 +115,36 @@ fn json_schema(val: Value) -> Arc<JsonObject> {
     }
 }
 
-/// Validates `repo` matches `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` and enforces
-/// `policy.github_allowed_owners` (and `policy.github_allowed_repos` if set).
-pub fn validate_repo(repo: &str, policy: &PolicyConfig) -> Result<(String, String)> {
+/// Pure helper returning `(program, argv)` for running `gh`, wrapping with
+/// `sudo -n -u <os_user> -H -- <gh_bin> <args...>` (no shell interpolation) when `os_user` is `Some`.
+pub fn build_gh_invocation(
+    gh_bin: &str,
+    args: &[String],
+    os_user: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    if let Some(u) = os_user {
+        let safe_user = validate_os_user(u)?;
+        let mut full = Vec::with_capacity(args.len() + 6);
+        full.extend([
+            "-n".to_string(),
+            "-u".to_string(),
+            safe_user.to_string(),
+            "-H".to_string(),
+            "--".to_string(),
+            gh_bin.to_string(),
+        ]);
+        full.extend(args.iter().cloned());
+        Ok(("sudo".to_string(), full))
+    } else {
+        Ok((gh_bin.to_string(), args.to_vec()))
+    }
+}
+
+pub fn validate_repo_for_owners(
+    repo: &str,
+    allowed_owners: &[String],
+    allowed_repos: &[String],
+) -> Result<(String, String)> {
     let parts: Vec<&str> = repo.split('/').collect();
     if parts.len() != 2 {
         bail!("invalid repo '{repo}': expected 'owner/name' format");
@@ -135,35 +162,37 @@ pub fn validate_repo(repo: &str, policy: &PolicyConfig) -> Result<(String, Strin
         );
     }
 
-    if !policy.github_allowed_owners.is_empty() {
-        let allowed = policy
-            .github_allowed_owners
+    if !allowed_owners.is_empty() {
+        let allowed = allowed_owners
             .iter()
             .any(|o| o.eq_ignore_ascii_case(owner));
         if !allowed {
             bail!(
                 "owner '{}' is not permitted by policy.github_allowed_owners ({:?})",
                 owner,
-                policy.github_allowed_owners
+                allowed_owners
             );
         }
     }
 
-    if !policy.github_allowed_repos.is_empty() {
-        let allowed = policy
-            .github_allowed_repos
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(repo));
+    if !allowed_repos.is_empty() {
+        let allowed = allowed_repos.iter().any(|r| r.eq_ignore_ascii_case(repo));
         if !allowed {
             bail!(
                 "repo '{}' is not permitted by policy.github_allowed_repos ({:?})",
                 repo,
-                policy.github_allowed_repos
+                allowed_repos
             );
         }
     }
 
     Ok((owner.to_string(), name.to_string()))
+}
+
+/// Validates `repo` matches `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` and enforces
+/// `policy.github_allowed_owners` (and `policy.github_allowed_repos` if set).
+pub fn validate_repo(repo: &str, policy: &PolicyConfig) -> Result<(String, String)> {
+    validate_repo_for_owners(repo, &policy.github_allowed_owners, &policy.github_allowed_repos)
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,13 +302,26 @@ impl GithubPlugin {
         tool_name: &str,
         arguments: Option<JsonObject>,
     ) -> Result<Value> {
+        let default_policy = queue.config().effective_user_policy("default");
+        self.execute_tool_for_user(queue, tool_name, arguments, &default_policy)
+            .await
+    }
+
+    pub async fn execute_tool_for_user(
+        &self,
+        queue: &TaskQueue,
+        tool_name: &str,
+        arguments: Option<JsonObject>,
+        user_policy: &EffectiveUserPolicy,
+    ) -> Result<Value> {
         let args_val = Value::Object(arguments.unwrap_or_default());
-        let policy_cfg = &queue.config().policy;
+        let allowed_owners = &user_policy.github_allowed_owners;
+        let allowed_repos = &queue.config().policy.github_allowed_repos;
 
         let (repo, gh_args): (String, Vec<String>) = match tool_name {
             "gh_repo_info" => {
                 let a: RepoInfoArgs = serde_json::from_value(args_val)?;
-                validate_repo(&a.repo, policy_cfg)?;
+                validate_repo_for_owners(&a.repo, allowed_owners, allowed_repos)?;
                 let cmd_args = vec![
                     "repo".into(),
                     "view".into(),
@@ -291,7 +333,7 @@ impl GithubPlugin {
             }
             "gh_pr_list" => {
                 let a: PrListArgs = serde_json::from_value(args_val)?;
-                validate_repo(&a.repo, policy_cfg)?;
+                validate_repo_for_owners(&a.repo, allowed_owners, allowed_repos)?;
                 if !matches!(a.state.as_str(), "open" | "closed" | "merged" | "all") {
                     bail!(
                         "invalid state '{}': must be one of open, closed, merged, all",
@@ -315,7 +357,7 @@ impl GithubPlugin {
             }
             "gh_pr_ops" => {
                 let a: PrOpsArgs = serde_json::from_value(args_val)?;
-                validate_repo(&a.repo, policy_cfg)?;
+                validate_repo_for_owners(&a.repo, allowed_owners, allowed_repos)?;
                 let mut cmd_args = vec!["pr".into()];
                 match a.action.as_str() {
                     "view" => {
@@ -412,7 +454,7 @@ impl GithubPlugin {
             }
             "gh_issue_ops" => {
                 let a: IssueOpsArgs = serde_json::from_value(args_val)?;
-                validate_repo(&a.repo, policy_cfg)?;
+                validate_repo_for_owners(&a.repo, allowed_owners, allowed_repos)?;
                 let mut cmd_args = vec!["issue".into()];
                 match a.action.as_str() {
                     "list" => {
@@ -515,7 +557,7 @@ impl GithubPlugin {
             }
             "gh_ci_status" => {
                 let a: CiStatusArgs = serde_json::from_value(args_val)?;
-                validate_repo(&a.repo, policy_cfg)?;
+                validate_repo_for_owners(&a.repo, allowed_owners, allowed_repos)?;
                 let cmd_args = if let Some(pr_num) = a.pr_number {
                     vec![
                         "pr".into(),
@@ -549,22 +591,33 @@ impl GithubPlugin {
             other => bail!("unknown github tool '{other}'"),
         };
 
-        self.run_gh(queue, tool_name, &repo, &gh_args).await
+        self.run_gh(
+            queue,
+            tool_name,
+            &user_policy.user_id,
+            user_policy.os_user.as_deref(),
+            &repo,
+            &gh_args,
+        )
+        .await
     }
 
     async fn run_gh(
         &self,
         queue: &TaskQueue,
         tool_name: &str,
+        user_id: &str,
+        os_user: Option<&str>,
         repo: &str,
         args: &[String],
     ) -> Result<Value> {
         let gh_bin = self.resolve_bin();
+        let (program, exec_args) = build_gh_invocation(&gh_bin, args, os_user)?;
         let timeout = Duration::from_secs(queue.config().server.default_timeout_secs.max(10));
         let started = Instant::now();
 
-        let mut cmd = Command::new(&gh_bin);
-        cmd.args(args)
+        let mut cmd = Command::new(&program);
+        cmd.args(&exec_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -576,7 +629,7 @@ impl GithubPlugin {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("failed to spawn GitHub CLI '{gh_bin}'"))?;
+            .with_context(|| format!("failed to spawn GitHub CLI '{program}'"))?;
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -619,9 +672,16 @@ impl GithubPlugin {
             "args": args,
         })
         .to_string();
-        let _ = queue.record_audit("mcp", tool_name, &args_str, "github", exit_code, duration_ms);
+        let _ = queue.record_audit_for_user(
+            "mcp",
+            user_id,
+            tool_name,
+            &args_str,
+            "github",
+            exit_code,
+            duration_ms,
+        );
 
-        // If stdout is valid JSON, include parsed JSON for cleaner LLM consumption
         let data = serde_json::from_str::<Value>(&stdout).ok();
 
         Ok(json!({

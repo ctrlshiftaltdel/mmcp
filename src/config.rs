@@ -54,12 +54,27 @@ impl Default for ServerSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct UserConfig {
+    pub password_hash: String,
+    pub os_user: Option<String>,
+    pub allow_raw_shell: Option<bool>,
+    pub allowed_cwds: Option<Vec<String>>,
+    pub allowed_plugins: Option<Vec<String>>,
+    pub allowed_sites: Option<Vec<String>>,
+    pub allowed_targets: Option<Vec<String>>,
+    pub github_allowed_owners: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
     /// "oauth", "static", or "none"
     pub mode: String,
     pub password_hash: String,
+    /// Multi-user RBAC map (`username -> UserConfig`). If empty, falls back to single-user mode (`default`).
+    pub users: BTreeMap<String, UserConfig>,
     pub static_tokens: Vec<String>,
     pub access_token_ttl_secs: i64,
     pub refresh_token_ttl_secs: i64,
@@ -72,6 +87,7 @@ impl Default for AuthConfig {
         Self {
             mode: "oauth".to_string(),
             password_hash: String::new(),
+            users: BTreeMap::new(),
             static_tokens: Vec::new(),
             access_token_ttl_secs: 3600,
             refresh_token_ttl_secs: 90 * 24 * 3600,
@@ -86,6 +102,78 @@ impl Default for AuthConfig {
                 "http://localhost:*".to_string(),
                 "http://127.0.0.1:*".to_string(),
             ],
+        }
+    }
+}
+
+/// Strict Linux username validation (`^[a-z_][a-z0-9_-]*\$?$`, 1..=32 chars).
+pub fn validate_os_user(username: &str) -> Result<&str> {
+    if username.is_empty() || username.len() > 32 {
+        anyhow::bail!("invalid os_user '{username}': must be 1..=32 characters");
+    }
+    let bytes = username.as_bytes();
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first == b'_') {
+        anyhow::bail!(
+            "invalid os_user '{username}': must match ^[a-z_][a-z0-9_-]*\\$?$"
+        );
+    }
+    let body = if bytes.last() == Some(&b'$') {
+        &bytes[1..bytes.len() - 1]
+    } else {
+        &bytes[1..]
+    };
+    if !body
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        anyhow::bail!(
+            "invalid os_user '{username}': must match ^[a-z_][a-z0-9_-]*\\$?$"
+        );
+    }
+    Ok(username)
+}
+
+/// Resolved per-user effective RBAC & execution policy.
+#[derive(Debug, Clone)]
+pub struct EffectiveUserPolicy {
+    pub user_id: String,
+    pub os_user: Option<String>,
+    pub allow_raw_shell: bool,
+    pub allowed_cwds: Option<Vec<String>>,
+    pub allowed_plugins: Option<Vec<String>>,
+    pub allowed_sites: Option<Vec<String>>,
+    pub allowed_targets: Option<Vec<String>>,
+    pub github_allowed_owners: Vec<String>,
+}
+
+impl EffectiveUserPolicy {
+    pub fn plugin_allowed(&self, plugin: &str, config: &AppConfig) -> bool {
+        let global_enabled = match plugin {
+            "site" => config.plugins.site,
+            "github" => config.plugins.github,
+            other => config.plugins.enabled.iter().any(|p| p == other),
+        };
+        if !global_enabled {
+            return false;
+        }
+        match &self.allowed_plugins {
+            Some(list) => list.iter().any(|p| p == "*" || p == plugin),
+            None => true,
+        }
+    }
+
+    pub fn site_allowed(&self, site: &str) -> bool {
+        match &self.allowed_sites {
+            Some(list) => list.iter().any(|s| s == "*" || s == site),
+            None => true,
+        }
+    }
+
+    pub fn target_allowed(&self, target: &str) -> bool {
+        match &self.allowed_targets {
+            Some(list) => list.iter().any(|t| t == "*" || t == target),
+            None => true,
         }
     }
 }
@@ -269,7 +357,51 @@ impl AppConfig {
 
         cfg.apply_env_overrides();
         cfg.normalize();
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (uname, ucfg) in &self.auth.users {
+            if let Some(ref os_user) = ucfg.os_user {
+                validate_os_user(os_user)
+                    .with_context(|| format!("invalid os_user configured for user '{uname}'"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves effective RBAC & execution policy for `user_id`.
+    /// When `auth.users` is empty (single-user mode), inherits global defaults with `os_user = None`.
+    pub fn effective_user_policy(&self, user_id: &str) -> EffectiveUserPolicy {
+        if let Some(ucfg) = self.auth.users.get(user_id) {
+            EffectiveUserPolicy {
+                user_id: user_id.to_string(),
+                os_user: ucfg.os_user.clone(),
+                allow_raw_shell: ucfg
+                    .allow_raw_shell
+                    .unwrap_or(self.policy.allow_raw_shell),
+                allowed_cwds: ucfg.allowed_cwds.clone(),
+                allowed_plugins: ucfg.allowed_plugins.clone(),
+                allowed_sites: ucfg.allowed_sites.clone(),
+                allowed_targets: ucfg.allowed_targets.clone(),
+                github_allowed_owners: ucfg
+                    .github_allowed_owners
+                    .clone()
+                    .unwrap_or_else(|| self.policy.github_allowed_owners.clone()),
+            }
+        } else {
+            EffectiveUserPolicy {
+                user_id: user_id.to_string(),
+                os_user: None,
+                allow_raw_shell: self.policy.allow_raw_shell,
+                allowed_cwds: None,
+                allowed_plugins: None,
+                allowed_sites: None,
+                allowed_targets: None,
+                github_allowed_owners: self.policy.github_allowed_owners.clone(),
+            }
+        }
     }
 
     pub fn apply_env_overrides(&mut self) {

@@ -27,9 +27,30 @@ auth:
   #   "static" - only static Bearer tokens
   #   "none"   - no auth (only for local development behind a trusted tunnel)
   mode: "oauth"
-  # Argon2id password hash for the OAuth /oauth/authorize login page.
+  # Argon2id password hash for single-user mode (when `auth.users` is empty).
   # Generate with: `mmcp auth hash-password`
   password_hash: ""
+  # Optional multi-user RBAC + per-user OS execution mapping.
+  # When `users` is non-empty, /oauth/authorize prompts for Username + Password.
+  # Leave empty (`{}`) for single-user backward-compatible mode (`user_id: "default"`).
+  users: {}
+    # elsa:
+    #   password_hash: "$argon2id$..."
+    #   os_user: "elsa"
+    #   allow_raw_shell: true
+    #   allowed_plugins: ["core", "shell", "site", "github", "custom"]
+    #   allowed_sites: ["*"]
+    #   allowed_targets: ["*"]
+    #   github_allowed_owners: ["elsa-org"]
+    # agents:
+    #   password_hash: "$argon2id$..."
+    #   os_user: "agents"
+    #   allow_raw_shell: false
+    #   allowed_cwds: ["/srv/agents-workspace"]
+    #   allowed_plugins: ["core", "site", "github"]
+    #   allowed_sites: ["staging-app"]
+    #   allowed_targets: ["local"]
+    #   github_allowed_owners: ["agents-sandbox"]
   # Optional static bearer tokens (e.g., for CLI/automation clients).
   # Generate with: `mmcp auth create-token`
   static_tokens: []
