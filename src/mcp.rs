@@ -123,14 +123,14 @@ impl MmcpServer {
             tools.push(
                 Tool::new(
                     "run_command",
-                    "Execute a shell command synchronously on a configured target (fast path). Returns exit code, duration, and redacted/truncated stdout & stderr.",
+                    "Execute a short shell command synchronously on a configured target (fast path). Set read_only=true for non-mutating commands to run concurrently without waiting on write locks. Call mmcp_whoami first to discover allowed targets and cwds.",
                     json_schema(json!({
                         "type": "object",
                         "properties": {
                             "command": { "type": "string", "description": "Shell command to execute" },
-                            "target": { "type": "string", "description": "Target name (defaults to policy.default_target)" },
-                            "cwd": { "type": "string", "description": "Working directory" },
-                            "read_only": { "type": "boolean", "description": "If true, bypasses per-(target, cwd) write serialization lock", "default": false },
+                            "target": { "type": "string", "description": "Target name from mmcp_whoami (defaults to policy.default_target)" },
+                            "cwd": { "type": "string", "description": "Working directory (must satisfy allowed_cwds if configured)" },
+                            "read_only": { "type": "boolean", "description": "If true, bypasses per-(target, cwd) write serialization lock for parallel execution", "default": false },
                             "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional timeout in seconds" }
                         },
                         "required": ["command"]
@@ -142,13 +142,13 @@ impl MmcpServer {
             tools.push(
                 Tool::new(
                     "enqueue_command",
-                    "Enqueue a shell command into the SQLite-backed async task queue. Returns a task_id immediately for polling with task_status.",
+                    "Enqueue a long-running shell command (builds, deploys, scripts) into the SQLite-backed async task queue. Returns a task_id immediately for polling with task_status.",
                     json_schema(json!({
                         "type": "object",
                         "properties": {
                             "command": { "type": "string", "description": "Shell command to execute asynchronously" },
-                            "target": { "type": "string", "description": "Target name (defaults to policy.default_target)" },
-                            "cwd": { "type": "string", "description": "Working directory" },
+                            "target": { "type": "string", "description": "Target name from mmcp_whoami (defaults to policy.default_target)" },
+                            "cwd": { "type": "string", "description": "Working directory (must satisfy allowed_cwds if configured)" },
                             "read_only": { "type": "boolean", "description": "If true, bypasses per-(target, cwd) write serialization lock", "default": false },
                             "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional timeout in seconds" }
                         },
@@ -160,6 +160,18 @@ impl MmcpServer {
         }
 
         if user_policy.plugin_allowed("core", cfg) {
+            tools.push(
+                Tool::new(
+                    "mmcp_whoami",
+                    "Inspect your current authenticated identity (user_id, Linux os_user), permitted targets and allowed_cwds, permitted sites, enabled plugins, and execution limits. Call this first when connecting to discover your boundaries.",
+                    json_schema(json!({
+                        "type": "object",
+                        "properties": {}
+                    })),
+                )
+                .with_annotations(ToolAnnotations::new().read_only(true).destructive(false)),
+            );
+
             tools.push(
                 Tool::new(
                     "task_status",
@@ -291,7 +303,12 @@ impl ServerHandler for MmcpServer {
     fn get_info(&self) -> ServerConfig {
         let mut cfg = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(
-                "mmcp (Multi-purpose MCP) gateway providing sync/async command execution and declarative YAML tools.",
+                "mmcp (Multi-purpose MCP) gateway. Usage guide for AI agents:\n\
+                 1. Call `mmcp_whoami` first to inspect your user_id, Linux os_user, permitted targets, allowed_cwds, and accessible sites.\n\
+                 2. For service/site operations, prefer declarative `site_*` tools (`site_list` -> `site_status`, `site_logs`, `site_control`, `site_deploy`) over raw shell commands.\n\
+                 3. Use `run_command` for quick commands and set `read_only: true` on non-mutating queries so they execute concurrently without waiting on per-(target, cwd) write locks.\n\
+                 4. Use `enqueue_command` for long-running builds, deploys, or scripts, then poll `task_status` (or cancel with `task_cancel`).\n\
+                 5. All outputs are secret-redacted and truncated; write operations on the same (target, cwd) are automatically serialized even across concurrent agents.",
             );
         cfg.server_info = Implementation::new("mmcp", env!("CARGO_PKG_VERSION"));
         cfg
@@ -364,6 +381,58 @@ impl MmcpServer {
         let tool_name = request.name.as_ref();
 
         match tool_name {
+            "mmcp_whoami" => {
+                if !user_policy.plugin_allowed("core", cfg) {
+                    tracing::warn!(user_id = uid, tool = tool_name, "rbac denied: core plugin disabled");
+                    return Ok(tool_err(format!(
+                        "user '{uid}' is not allowed to use core tools"
+                    )));
+                }
+                let targets: Vec<Value> = cfg
+                    .targets
+                    .iter()
+                    .filter(|(name, _)| user_policy.target_allowed(name))
+                    .map(|(name, t)| {
+                        json!({
+                            "name": name,
+                            "kind": t.kind,
+                            "default_cwd": t.default_cwd,
+                            "allowed_cwds": t.allowed_cwds,
+                        })
+                    })
+                    .collect();
+                let sites: Vec<&str> = cfg
+                    .sites
+                    .iter()
+                    .filter(|(name, s)| {
+                        user_policy.site_allowed(name) && user_policy.target_allowed(&s.target)
+                    })
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                let enabled_plugins: Vec<&str> = ["core", "shell", "site", "github", "custom"]
+                    .into_iter()
+                    .filter(|p| user_policy.plugin_allowed(p, cfg))
+                    .filter(|p| *p != "shell" || user_policy.allow_raw_shell)
+                    .collect();
+                let custom_tools: Vec<&str> = if user_policy.plugin_allowed("custom", cfg) {
+                    self.custom_tools.keys().map(String::as_str).collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(json_text_ok(&json!({
+                    "user_id": uid,
+                    "os_user": os_user,
+                    "allow_raw_shell": user_policy.allow_raw_shell,
+                    "default_target": cfg.policy.default_target,
+                    "default_timeout_secs": cfg.server.default_timeout_secs,
+                    "max_output_chars": cfg.server.max_output_chars,
+                    "allowed_cwds": user_policy.allowed_cwds,
+                    "enabled_plugins": enabled_plugins,
+                    "targets": targets,
+                    "sites": sites,
+                    "custom_tools": custom_tools,
+                })))
+            }
             "run_command" => {
                 if !user_policy.plugin_allowed("shell", cfg) || !user_policy.allow_raw_shell {
                     tracing::warn!(user_id = uid, tool = tool_name, "rbac denied: raw shell disabled");

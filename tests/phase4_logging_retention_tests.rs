@@ -450,3 +450,59 @@ async fn test_http_request_id_middleware_header() {
         .unwrap();
     assert!(!generated.is_empty());
 }
+
+#[test]
+fn test_mmcp_whoami_and_server_instructions() {
+    use mmcp::config::{SiteConfig, SiteKind, UserConfig};
+    use rmcp::handler::server::ServerHandler;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.server.db_path = dir.path().join("mmcp.db");
+    cfg.sites.insert(
+        "nginx".to_string(),
+        SiteConfig {
+            target: "local".to_string(),
+            kind: SiteKind::Systemd,
+            service: Some("nginx".to_string()),
+            ..SiteConfig::default()
+        },
+    );
+    cfg.auth.users.insert(
+        "agents".to_string(),
+        UserConfig {
+            password_hash: "dummy".to_string(),
+            os_user: Some("agents".to_string()),
+            allow_raw_shell: Some(true),
+            allowed_cwds: Some(vec!["/home/agents".to_string(), "/tmp".to_string()]),
+            allowed_plugins: Some(vec![
+                "core".to_string(),
+                "shell".to_string(),
+                "site".to_string(),
+            ]),
+            allowed_sites: Some(vec!["*".to_string()]),
+            allowed_targets: Some(vec!["local".to_string()]),
+            ..UserConfig::default()
+        },
+    );
+
+    let config = Arc::new(cfg);
+    let db = Database::open(&config.server.db_path).unwrap();
+    let policy =
+        Arc::new(PolicyEngine::new(&config.policy, config.server.max_output_chars).unwrap());
+    let queue = TaskQueue::new(db, config.clone(), policy);
+    let server = MmcpServer::with_options(queue, None, "agents".to_string()).unwrap();
+
+    // Server instructions guide agents to call mmcp_whoami and prefer site_*
+    let info = server.get_info();
+    let instructions = info.instructions.expect("server instructions should be set");
+    assert!(instructions.contains("mmcp_whoami"));
+    assert!(instructions.contains("site_list"));
+    assert!(instructions.contains("read_only: true"));
+    assert!(instructions.contains("enqueue_command"));
+
+    // mmcp_whoami is exposed for the user
+    let user_policy = config.effective_user_policy("agents");
+    let tools = server.build_tools_for_user(&user_policy);
+    assert!(tools.iter().any(|t| t.name == "mmcp_whoami"));
+}
