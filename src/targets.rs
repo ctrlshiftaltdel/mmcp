@@ -2,11 +2,46 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::config::{TargetConfig, TargetKind, validate_os_user};
+
+/// Maximum bytes captured in memory per subprocess stdout/stderr pipe (2 MiB).
+pub const MAX_PIPE_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads from `reader` up to `max_bytes`, then drains any remaining bytes into a fixed 8 KiB
+/// scratch buffer until EOF so the child process never blocks or gets SIGPIPE.
+pub async fn read_pipe_bounded<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut dropped: usize = 0;
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = n.min(max_bytes - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    dropped += n - take;
+                } else {
+                    dropped += n;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let mut out = String::from_utf8_lossy(&buf).into_owned();
+    if dropped > 0 {
+        out.push_str(&format!(
+            "\n... [output capture capped at {max_bytes} bytes; {dropped} bytes discarded] ...\n"
+        ));
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -55,19 +90,17 @@ where
     let stderr_pipe = child.stderr.take();
 
     let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut out) = stdout_pipe {
-            let _ = out.read_to_end(&mut buf).await;
+        match stdout_pipe {
+            Some(out) => read_pipe_bounded(out, MAX_PIPE_CAPTURE_BYTES).await,
+            None => String::new(),
         }
-        String::from_utf8_lossy(&buf).into_owned()
     });
 
     let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut err) = stderr_pipe {
-            let _ = err.read_to_end(&mut buf).await;
+        match stderr_pipe {
+            Some(err) => read_pipe_bounded(err, MAX_PIPE_CAPTURE_BYTES).await,
+            None => String::new(),
         }
-        String::from_utf8_lossy(&buf).into_owned()
     });
 
     let mut timed_out = false;
@@ -212,7 +245,7 @@ pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
-async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+pub(crate) async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(p) = pid {
         let pgid = p as libc::pid_t;

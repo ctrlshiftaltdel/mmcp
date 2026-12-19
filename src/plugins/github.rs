@@ -6,11 +6,11 @@ use anyhow::{Context, Result, bail};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::config::{EffectiveUserPolicy, PolicyConfig, validate_os_user};
 use crate::queue::TaskQueue;
+use crate::targets::{MAX_PIPE_CAPTURE_BYTES, read_pipe_bounded, terminate_child};
 
 pub const GITHUB_TOOL_NAMES: &[&str] = &[
     "gh_repo_info",
@@ -630,32 +630,30 @@ impl GithubPlugin {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn GitHub CLI '{program}'"))?;
+        let pid = child.id();
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
         let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut out) = stdout_pipe {
-                let _ = out.read_to_end(&mut buf).await;
+            match stdout_pipe {
+                Some(out) => read_pipe_bounded(out, MAX_PIPE_CAPTURE_BYTES).await,
+                None => String::new(),
             }
-            String::from_utf8_lossy(&buf).into_owned()
         });
 
         let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr_pipe {
-                let _ = err.read_to_end(&mut buf).await;
+            match stderr_pipe {
+                Some(err) => read_pipe_bounded(err, MAX_PIPE_CAPTURE_BYTES).await,
+                None => String::new(),
             }
-            String::from_utf8_lossy(&buf).into_owned()
         });
 
         let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
             Ok(Ok(st)) => (st.code(), false),
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                terminate_child(&mut child, pid).await;
                 (None, true)
             }
         };

@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{Form, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -15,15 +17,105 @@ use chrono::Utc;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::config::AppConfig;
 use crate::db::{Database, OAuthClient, OAuthCode, OAuthToken};
 
+const MAX_OAUTH_CLIENTS: i64 = 500;
+const ARGON2_MAX_CONCURRENT: usize = 4;
+
+#[derive(Debug)]
+struct SlidingWindowLimiter {
+    window: Duration,
+    max_requests: usize,
+    buckets: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl SlidingWindowLimiter {
+    fn new(max_requests: usize, window: Duration) -> Self {
+        Self {
+            window,
+            max_requests,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check_and_record(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(self.window).unwrap_or(now);
+        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
+
+        if map.len() > 1024 {
+            map.retain(|_, timestamps| {
+                timestamps.retain(|&t| t > cutoff);
+                !timestamps.is_empty()
+            });
+        }
+
+        let entry = map.entry(key.to_string()).or_default();
+        entry.retain(|&t| t > cutoff);
+        if entry.len() >= self.max_requests {
+            return false;
+        }
+        entry.push(now);
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthState {
     pub config: Arc<AppConfig>,
     pub db: Database,
+    argon2_semaphore: Arc<Semaphore>,
+    authorize_limiter: Arc<SlidingWindowLimiter>,
+    register_limiter: Arc<SlidingWindowLimiter>,
+}
+
+impl AuthState {
+    pub fn new(config: Arc<AppConfig>, db: Database) -> Self {
+        Self {
+            config,
+            db,
+            argon2_semaphore: Arc::new(Semaphore::new(ARGON2_MAX_CONCURRENT)),
+            authorize_limiter: Arc::new(SlidingWindowLimiter::new(15, Duration::from_secs(60))),
+            register_limiter: Arc::new(SlidingWindowLimiter::new(10, Duration::from_secs(60))),
+        }
+    }
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return real_ip.to_string();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.to_string();
+    }
+    "unknown".to_string()
+}
+
+/// Constant-time byte slice equality check (avoids timing side-channels on secrets).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +218,109 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Host-safe wildcard matcher where `*` ONLY matches valid DNS label characters
+/// `[A-Za-z0-9-]` (never `.`, `/`, `@`, `:`). Comparison is ASCII case-insensitive.
+fn host_label_wildcard_match(pattern: &str, host: &str) -> bool {
+    let p: Vec<u8> = pattern.as_bytes().iter().map(|b| b.to_ascii_lowercase()).collect();
+    let h: Vec<u8> = host.as_bytes().iter().map(|b| b.to_ascii_lowercase()).collect();
+    let (mut pi, mut hi) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    let is_label_char = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+
+    while hi < h.len() {
+        if pi < p.len() && p[pi] == h[hi] {
+            pi += 1;
+            hi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = hi;
+            pi += 1;
+        } else if let Some(s) = star_idx
+            && is_label_char(h[match_idx])
+        {
+            pi = s + 1;
+            match_idx += 1;
+            hi = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn split_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        Some((host, Some(port)))
+    } else {
+        Some((authority, None))
+    }
+}
+
+fn redirect_pattern_matches(pattern: &str, parsed: &Url, cand_host: &str) -> bool {
+    let Some((pat_scheme, rest)) = pattern.split_once("://") else {
+        return false;
+    };
+    if pat_scheme != parsed.scheme() {
+        return false;
+    }
+
+    let (authority, maybe_path_pat) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+
+    let Some((pat_host, pat_port)) = split_authority_host_port(authority) else {
+        return false;
+    };
+
+    if !host_label_wildcard_match(pat_host, cand_host) {
+        return false;
+    }
+
+    match pat_port {
+        Some("*") => {}
+        Some(port_str) => {
+            let Ok(expected_port) = port_str.parse::<u16>() else {
+                return false;
+            };
+            if parsed.port() != Some(expected_port) {
+                return false;
+            }
+        }
+        None => {
+            if parsed.port().is_some() {
+                return false;
+            }
+        }
+    }
+
+    if let Some(path_pat) = maybe_path_pat
+        && !wildcard_match(path_pat, parsed.path())
+    {
+        return false;
+    }
+
+    true
+}
+
 pub fn is_redirect_uri_allowed(uri: &str, patterns: &[String]) -> bool {
     let Ok(parsed) = Url::parse(uri) else {
         return false;
@@ -136,7 +331,15 @@ pub fn is_redirect_uri_allowed(uri: &str, patterns: &[String]) -> bool {
     if parsed.fragment().is_some() {
         return false;
     }
-    patterns.iter().any(|pat| wildcard_match(pat, uri))
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(cand_host) = parsed.host_str() else {
+        return false;
+    };
+    patterns
+        .iter()
+        .any(|pat| redirect_pattern_matches(pat, &parsed, cand_host))
 }
 
 // --- Metadata Endpoints ---
@@ -230,8 +433,28 @@ struct RegisterClientResponse {
 
 async fn register_client(
     State(state): State<AuthState>,
+    headers: HeaderMap,
     Json(req): Json<RegisterClientRequest>,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers);
+    if !state.register_limiter.check_and_record(&client_ip) {
+        tracing::warn!(ip = %client_ip, "oauth register rate limit exceeded");
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            "too many client registration requests; please retry later",
+        );
+    }
+
+    if state.db.count_oauth_clients().unwrap_or(0) >= MAX_OAUTH_CLIENTS {
+        tracing::warn!(ip = %client_ip, "oauth register rejected: max client cap reached");
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_clients",
+            "maximum registered OAuth clients reached",
+        );
+    }
+
     if req.redirect_uris.is_empty() {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -396,6 +619,23 @@ fn validate_authorize_params(
     Ok(client)
 }
 
+fn html_with_security_headers(status: StatusCode, body: String) -> Response {
+    let mut resp = (status, Html(body)).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn authorize_get(
     State(state): State<AuthState>,
     Query(q): Query<AuthorizeQuery>,
@@ -416,30 +656,42 @@ async fn authorize_get(
         &code_challenge_method,
     ) {
         Ok(c) => c,
-        Err((status, msg)) => return (status, Html(render_error_page(&msg))).into_response(),
+        Err((status, msg)) => return html_with_security_headers(status, render_error_page(&msg)),
     };
 
     let client_label = client.client_name.as_deref().unwrap_or(&client.client_id);
     let multi_user = !state.config.auth.users.is_empty();
-    Html(render_authorize_page(
-        client_label,
-        &client_id,
-        &redirect_uri,
-        &scope,
-        &oauth_state,
-        &code_challenge,
-        &code_challenge_method,
-        multi_user,
-        "",
-        None,
-    ))
-    .into_response()
+    html_with_security_headers(
+        StatusCode::OK,
+        render_authorize_page(
+            client_label,
+            &client_id,
+            &redirect_uri,
+            &scope,
+            &oauth_state,
+            &code_challenge,
+            &code_challenge_method,
+            multi_user,
+            "",
+            None,
+        ),
+    )
 }
 
 async fn authorize_post(
     State(state): State<AuthState>,
+    headers: HeaderMap,
     Form(form): Form<AuthorizeForm>,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers);
+    if !state.authorize_limiter.check_and_record(&client_ip) {
+        tracing::warn!(ip = %client_ip, "oauth authorize rate limit exceeded");
+        return html_with_security_headers(
+            StatusCode::TOO_MANY_REQUESTS,
+            render_error_page("Too many authorization attempts. Please try again later."),
+        );
+    }
+
     let client = match validate_authorize_params(
         &state,
         Some("code"),
@@ -449,7 +701,7 @@ async fn authorize_post(
         &form.code_challenge_method,
     ) {
         Ok(c) => c,
-        Err((status, msg)) => return (status, Html(render_error_page(&msg))).into_response(),
+        Err((status, msg)) => return html_with_security_headers(status, render_error_page(&msg)),
     };
 
     if form.action == "deny" {
@@ -464,17 +716,36 @@ async fn authorize_post(
     }
 
     let multi_user = !state.config.auth.users.is_empty();
-    let authenticated_user_id: Option<String> = if multi_user {
+    let candidate: Option<(String, String)> = if multi_user {
         let uname = form.username.trim();
         state
             .config
             .auth
             .users
             .get(uname)
-            .filter(|ucfg| verify_password(&form.password, &ucfg.password_hash))
-            .map(|_| uname.to_string())
-    } else if verify_password(&form.password, &state.config.auth.password_hash) {
-        Some("default".to_string())
+            .map(|ucfg| (uname.to_string(), ucfg.password_hash.clone()))
+    } else {
+        Some((
+            "default".to_string(),
+            state.config.auth.password_hash.clone(),
+        ))
+    };
+
+    let authenticated_user_id: Option<String> = if let Some((uname, stored_hash)) = candidate {
+        let _permit = match state.argon2_semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => {
+                return html_with_security_headers(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    render_error_page("Authentication service unavailable"),
+                );
+            }
+        };
+        let pwd = form.password.clone();
+        let valid = tokio::task::spawn_blocking(move || verify_password(&pwd, &stored_hash))
+            .await
+            .unwrap_or(false);
+        if valid { Some(uname) } else { None }
     } else {
         None
     };
@@ -492,9 +763,9 @@ async fn authorize_post(
         } else {
             "Invalid password. Please try again."
         };
-        return (
+        return html_with_security_headers(
             StatusCode::UNAUTHORIZED,
-            Html(render_authorize_page(
+            render_authorize_page(
                 client_label,
                 &form.client_id,
                 &form.redirect_uri,
@@ -505,9 +776,8 @@ async fn authorize_post(
                 multi_user,
                 form.username.trim(),
                 Some(msg),
-            )),
-        )
-            .into_response();
+            ),
+        );
     };
 
     let code = generate_random_token(32);
@@ -624,7 +894,7 @@ fn verify_client_secret_if_required(
     match &client.client_secret_hash {
         None => true,
         Some(expected_hash) => provided_secret
-            .map(|s| sha256_hex(s) == *expected_hash)
+            .map(|s| constant_time_eq(sha256_hex(s).as_bytes(), expected_hash.as_bytes()))
             .unwrap_or(false),
     }
 }
@@ -921,13 +1191,13 @@ pub async fn bearer_auth_middleware(
         return unauthorized_response(&state.config);
     };
 
-    // 1. Check configured static_tokens
+    // 1. Check configured static_tokens (constant-time)
     if state
         .config
         .auth
         .static_tokens
         .iter()
-        .any(|t| !t.is_empty() && t == token)
+        .any(|t| !t.is_empty() && constant_time_eq(t.as_bytes(), token.as_bytes()))
     {
         req.extensions_mut().insert(AuthenticatedUser {
             user_id: "default".to_string(),

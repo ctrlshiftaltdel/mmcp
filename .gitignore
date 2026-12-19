@@ -6,3 +6,5 @@ Cargo.lock
 config.yaml
 .env
 .DS_Store
+LOCAL_OPS.md
+docs/private/

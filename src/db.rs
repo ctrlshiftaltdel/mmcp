@@ -93,6 +93,7 @@ pub struct PruneStats {
     pub audit_deleted: usize,
     pub oauth_codes_deleted: usize,
     pub oauth_tokens_deleted: usize,
+    pub oauth_clients_deleted: usize,
 }
 
 impl PruneStats {
@@ -101,6 +102,7 @@ impl PruneStats {
             + self.audit_deleted
             + self.oauth_codes_deleted
             + self.oauth_tokens_deleted
+            + self.oauth_clients_deleted
     }
 }
 
@@ -469,6 +471,20 @@ impl Database {
         self.mark_task_cancelled_for_user(id, finished_at, None)
     }
 
+    /// Marks any tasks stuck in `running` from a previous server crash/restart as `failed`.
+    pub fn recover_orphaned_running_tasks(&self, finished_at: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let rows = conn.execute(
+            "UPDATE tasks
+             SET status = 'failed',
+                 error_message = 'interrupted by server restart',
+                 finished_at = ?1
+             WHERE status = 'running'",
+            params![finished_at],
+        )?;
+        Ok(rows)
+    }
+
     pub fn mark_task_cancelled_for_user(
         &self,
         id: &str,
@@ -523,6 +539,12 @@ impl Database {
     }
 
     // --- OAuth Clients ---
+
+    pub fn count_oauth_clients(&self) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+        Ok(count)
+    }
 
     pub fn insert_oauth_client(&self, client: &OAuthClient) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -960,6 +982,17 @@ impl Database {
         stats.oauth_tokens_deleted += conn.execute(
             "DELETE FROM oauth_tokens WHERE refresh_expires_at < ?1 OR revoked = 1",
             params![now_unix],
+        )?;
+
+        // 7. Stale OAuth clients older than 30 days with no active (non-revoked) tokens
+        let client_cutoff = now_unix - 30 * 24 * 3600;
+        stats.oauth_clients_deleted += conn.execute(
+            "DELETE FROM oauth_clients
+             WHERE created_at < ?1
+               AND client_id NOT IN (
+                   SELECT DISTINCT client_id FROM oauth_tokens WHERE revoked = 0
+               )",
+            params![client_cutoff],
         )?;
 
         if stats.total_deleted() > 0 {

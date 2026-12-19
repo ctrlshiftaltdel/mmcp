@@ -597,15 +597,48 @@ impl TaskQueue {
         self.db.insert_audit_log(&entry)
     }
 
-    /// Spawns the background worker loop (plus periodic SQLite retention cleanup).
+    /// Drops idle per-`(target, cwd)` write locks that are not currently held by any task.
+    pub fn cleanup_idle_write_locks(&self) -> usize {
+        let mut locks = self.write_locks.lock().expect("write_locks mutex poisoned");
+        let before = locks.len();
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+        before.saturating_sub(locks.len())
+    }
+
+    /// Spawns the background worker loop (plus startup orphan recovery & periodic SQLite cleanup).
     /// Sending `true` on `shutdown_rx` stops it cleanly.
     pub fn spawn_worker(&self, mut shutdown_rx: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
         let queue = self.clone();
         tokio::spawn(async move {
+            // Recover any orphaned `running` tasks left over from a previous crash/restart.
+            {
+                let db = queue.db.clone();
+                let now_str = Utc::now().to_rfc3339();
+                match tokio::task::spawn_blocking(move || {
+                    db.recover_orphaned_running_tasks(&now_str)
+                })
+                .await
+                {
+                    Ok(Ok(count)) if count > 0 => {
+                        tracing::warn!(
+                            recovered_tasks = count,
+                            "recovered orphaned running tasks from previous server restart"
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %format!("{e:#}"), "failed to recover orphaned tasks");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "orphan recovery join error");
+                    }
+                    _ => {}
+                }
+            }
+
             let cleanup_interval_secs = queue.config.retention.cleanup_interval_secs;
             let mut next_cleanup = if cleanup_interval_secs > 0 {
                 // Run once on startup
-                queue.run_retention_prune();
+                queue.run_retention_prune().await;
                 let effective = cleanup_interval_secs.max(60);
                 Some(tokio::time::Instant::now() + Duration::from_secs(effective))
             } else {
@@ -620,7 +653,11 @@ impl TaskQueue {
                 if let Some(deadline) = next_cleanup
                     && tokio::time::Instant::now() >= deadline
                 {
-                    queue.run_retention_prune();
+                    queue.run_retention_prune().await;
+                    let removed_locks = queue.cleanup_idle_write_locks();
+                    if removed_locks > 0 {
+                        tracing::debug!(removed_locks, "cleaned up idle write locks");
+                    }
                     let effective = cleanup_interval_secs.max(60);
                     next_cleanup =
                         Some(tokio::time::Instant::now() + Duration::from_secs(effective));
@@ -661,25 +698,33 @@ impl TaskQueue {
         })
     }
 
-    fn run_retention_prune(&self) {
+    async fn run_retention_prune(&self) {
+        let db = self.db.clone();
+        let retention = self.config.retention.clone();
         let now = Utc::now();
-        match self
-            .db
-            .prune_expired(&self.config.retention, &now.to_rfc3339(), now.timestamp())
+        let now_rfc = now.to_rfc3339();
+        let now_unix = now.timestamp();
+
+        match tokio::task::spawn_blocking(move || db.prune_expired(&retention, &now_rfc, now_unix))
+            .await
         {
-            Ok(stats) => {
+            Ok(Ok(stats)) => {
                 if stats.total_deleted() > 0 {
                     tracing::info!(
                         tasks_deleted = stats.tasks_deleted,
                         audit_deleted = stats.audit_deleted,
                         oauth_codes_deleted = stats.oauth_codes_deleted,
                         oauth_tokens_deleted = stats.oauth_tokens_deleted,
+                        oauth_clients_deleted = stats.oauth_clients_deleted,
                         "pruned expired sqlite records"
                     );
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(error = %format!("{e:#}"), "sqlite retention prune failed");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "sqlite retention prune join error");
             }
         }
     }

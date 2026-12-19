@@ -724,10 +724,7 @@ pub async fn serve_stdio(server: MmcpServer) -> Result<()> {
 
 /// Builds the full Axum HTTP router with OAuth 2.1 routes, `/healthz`, and Bearer-protected `/mcp`.
 pub fn build_http_router(config: Arc<AppConfig>, db: Database, server: MmcpServer) -> Router {
-    let auth_state = AuthState {
-        config: config.clone(),
-        db,
-    };
+    let auth_state = AuthState::new(config.clone(), db);
 
     let mut allowed_hosts = vec![
         "localhost".to_string(),
